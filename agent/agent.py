@@ -18,34 +18,35 @@ because they need their own abstraction:
 Loop control is two plain booleans (`self._done`, `self._failed`), not a
 Phase state machine — same shape as Claude Code's queryLoop: call model
 -> dispatch tools -> collect results -> check stop conditions -> repeat.
-Planning lives in the conversation (system prompt + skill hints), not in
+Planning lives in the conversation (system prompt), not in
 a parallel execution-queue data structure.
 """
-import ast, json, logging, asyncio, signal, time, random, re, weakref
+import ast, hashlib, json, logging, asyncio, signal, time, random, re, weakref
 from typing import Any, Callable
 from collections import defaultdict, deque
 
 from agent.llm import LLM
 from session.memory import (
     load_history, save_history, clear_history,
+    MemoryManager, make_scope, reset_memory_scope, set_memory_scope,
+    append_observation, get_observation, get_observations, load_checkpoints,
+    mark_checkpoints_completed, LAST_RUN_PATH,
     remember_episodic, remember_semantic, remember_user_facts,
-    store_post_mortem, get_post_mortems, get_relevant_memories, get_insights,
-    store_insight, get_similar_trajectories, get_episode_replay,
+    store_post_mortem, store_insight,
     score_complexity, should_consolidate, consolidate_memory,
-    update_skill_metric, get_storage_summary,
+    get_storage_summary,
     save_last_run, load_last_run, clear_last_run, estimate_iterations_needed,
     append_steps as _append_steps_to_disk, get_steps as _get_persisted_steps,
     clear_steps as _clear_persisted_steps,
 )
 from session.events import append_event
 from agent.system_prompts import build_system_prompt, _tokenize
-from agent.skills import load_all_skills, build_context_from_history
-from agent.skills import runtime as skill_runtime
 from tools.plugins import load_plugin_tools
 from tools.executor import set_execution_state
 from agent.activity_timeline import emit_activity_event, update_activity_event, get_activity_timeline
 from agent.penzermodule.resource_monitor import ResourceMonitor
 from agent.penzermodule import context, execution, loop
+from agent.penzermodule.guard import LoopGuard
 from agent.config import (
     ITER_BY_COMPLEXITY, STUCK_MIN, MAX_FAILURES,
     MAX_RUNTIME_SECONDS, ABSOLUTE_MAX_ITER,
@@ -119,14 +120,12 @@ class PenzerAgent:
         self.llm      = LLM()
         self.tools    = {}
         self.history  = load_history()
+        self._memory_session_id = f"{int(time.time() * 1000)}_{random.randint(1000, 9999)}"
         self.on_status: Callable[[str], None] = lambda m: None
         self.on_plan: Callable[[list[dict]], None] = lambda plan: None
         self.on_budget_prompt: Callable[[dict], bool] = lambda details: False
         self._fn_cache: dict = {}
         self._reset()
-        data = load_all_skills()
-        self.core_skills = data["core"]
-        self.gen_skills = []
         self._monitor       = ResourceMonitor()
         self._shutdown      = False
         self._backoff       = 30.0  # FIX #1: Start at 30s not 1s (OpenRouter rate limit floor)
@@ -142,10 +141,6 @@ class PenzerAgent:
         self._trace:               list  = []
         self._failures:            int   = 0
         self._goal:                str   = ""
-        self._skills_dirty:        bool  = False
-        self._matched_skills:      list  = []
-        self._last_matched_skills: list  = []
-        self._active_skills:       list  = []
         self._system_prompt:       str   = ""
         self._prompt_extra:        str   = ""
         self._consec_errors:       dict  = defaultdict(int)
@@ -158,16 +153,19 @@ class PenzerAgent:
         self._tokens_before_run:   int   = 0
         self._resume_boundary_trace_len:   int = 0
         self._resume_boundary_history_len: int = 0
-        self._task_insights:       list  = []
-        self._past_trajectories:   list  = []
         self._trimming:            bool  = False
         self._trim_failures:       int   = 0
-        self._skill_gate_shown:    bool  = False
-        self._meta_skill_triggered:bool  = False
-        self._skill_plan:          list  = []
-        self._skill_steps:         dict  = {}
-        self._skill_done:          set   = set()
         self._working_mem: deque = deque(maxlen=WORKING_MEMORY_SIZE)
+        self._guard = LoopGuard()
+        self._evidence_nudged: bool = False
+        self._context_state = context.ContextState()
+        self._context_metrics = {}
+        self._context_reconstruction_count = 0
+        self._context_compaction_count = 0
+        self._context_retrieval_count = 0
+        self._context_cached_memory_retrievals = 0
+        self._context_memory_cache = {}
+        self._context_invocation_metrics: list[dict] = []
         # Belief state — informational/display only, doesn't gate the loop.
         self._belief: dict = {
             "goal_progress": "not_started", "verified_facts": [], "assumptions": [],
@@ -245,8 +243,6 @@ class PenzerAgent:
         self._pending_steps.append(step)
         if kind in {"final_answer", "reasoning", "trusted_data"}:
             self._safe_status("Preparing final response…")
-        elif kind == "recovery" and description.startswith("Model self-selected skill"):
-            self._safe_status("Skill selected…")
         else:
             self._safe_status(description)
         return step
@@ -294,7 +290,7 @@ class PenzerAgent:
     def _working_mem_summary(self) -> str:
         if not self._working_mem:
             return ""
-        return "WORKING MEM: " + " | ".join(list(self._working_mem)[-3:])
+        return ("WORKING MEM: " + " | ".join(list(self._working_mem)[-3:]))[:800]
 
     # ------------------------------------------------------------------
     # Belief (display-only summary of progress, not a state machine)
@@ -323,9 +319,6 @@ class PenzerAgent:
             lines.append(f"  Last: {b['last_action']} -> {b['last_outcome']}")
         return "\n".join(lines)
 
-    # ------------------------------------------------------------------
-    # Skills (informational plan — steers the prompt, doesn't gate the loop)
-    # ------------------------------------------------------------------
     def _max_iter_for_complexity(self, score: float) -> int:
         if score < 0.3:
             return ITER_BY_COMPLEXITY["simple"]
@@ -335,37 +328,6 @@ class PenzerAgent:
 
     def _looks_like_memory_query(self, query: str) -> bool:
         return bool(_MEMORY_CUE_RE.search(query))
-
-    def _match_core_skills(self, user_input: str) -> list:
-        return skill_runtime.match_core_skills(self, user_input)
-
-    def _orchestrate_skills(self) -> None:
-        skill_runtime.orchestrate_skills(self)
-
-    @staticmethod
-    def _skill_plan_sections(skill) -> list[str]:
-        return skill_runtime.skill_plan_sections(skill)
-
-    def _skill_plan_summary(self) -> str:
-        if not self._skill_plan:
-            return ""
-        total = len(self._skill_plan)
-        done  = sum(1 for s in self._skill_plan if s["done"])
-        lines = [f"SKILL PLAN [{done}/{total} steps]"]
-        for s in [s for s in self._skill_plan if not s["done"]][:3]:
-            lines.append(f"  [{s['skill']}] step {s['step']+1}: {s['instruction'][:80]}")
-            if s.get("success_criteria"):
-                lines.append(f"    done when: {s['success_criteria'][:100]}")
-        return "\n".join(lines)
-
-    def _mark_skill_step_done(self, tool_name: str) -> None:
-        skill_runtime.mark_skill_step_done(self, tool_name)
-
-    def _skills_for_tool(self, tool_name: str) -> list:
-        return skill_runtime.skills_for_tool(self, tool_name)
-
-    def _apply_skill_selection(self, skill_used: str | None) -> None:
-        skill_runtime.apply_skill_selection(self, skill_used)
 
     # ------------------------------------------------------------------
     # Reflection: JSON extraction, completion eval, post-mortems, stuck
@@ -427,32 +389,6 @@ class PenzerAgent:
         except Exception as e:
             logger.debug("Post-mortem: %s", e)
 
-    def _stuck(self) -> bool:
-        """Same tool result repeating, or the same tool+args signature 3+
-        times, within a small trailing window."""
-        # FIX #6: Remove boundary check - always use full recent history
-        w    = self.history[-6:]
-        msgs = [m for m in w if m.get("role") == "tool"]
-        if len(msgs) < STUCK_MIN:
-            return False
-        if len({str(m.get("content", ""))[:80] for m in msgs}) == 1:
-            return True
-        signatures = []
-        for m in w:
-            if m.get("role") == "assistant":
-                try:
-                    entry = json.loads(m["content"])
-                    for tc in entry.get("tools", []):
-                        name = tc.get("tool") or tc.get("name") or ""
-                        args = tc.get("args") if "args" in tc else tc.get("arguments", {})
-                        signatures.append(f"{name}:{json.dumps(args, sort_keys=True)}")
-                except Exception:
-                    pass
-        if len(signatures) >= 3 and len(set(signatures)) == 1:
-            return True
-        recent = self._trace[-STUCK_MIN:]
-        return len(recent) >= STUCK_MIN and all(not s["success"] for s in recent)
-
     def _find_partial_result(self) -> str | None:
         """If the model already produced a concrete answer that admits
         it's incomplete, surface THAT instead of looping for more."""
@@ -461,24 +397,6 @@ class PenzerAgent:
             if result and any(sig in result.lower() for sig in ("incomplete", "partial", "did not perform", "was not performed")):
                 return result
         return None
-
-    async def _reflect(self) -> str:
-        failed = "\n".join(f"  {s['tool']} -> {s.get('error_type','?')}: {s['result'][:80]}"
-                            for s in self._trace[-3:] if not s["success"]) or "  (none)"
-        try:
-            r = await asyncio.wait_for(
-                self.llm.chat(
-                    system="Debug agent failures. DIAGNOSIS then NEXT STEP.",
-                    messages=[{"role": "user", "content": f"GOAL: {self._goal}\n{self._belief_summary()}\nFAILED:\n{failed}\n\nDIAGNOSIS:\nNEXT:"}],
-                ), timeout=15,
-            )
-            return r.get("content", "Try completely different approach")
-        except asyncio.TimeoutError:
-            logger.warning("_reflect timed out after 15s")
-            return "Reflection timed out — try a completely different approach."
-        except Exception as e:
-            logger.debug("Reflect: %s", e)
-            return "Try a completely different approach."
 
     def _can_extend_iterations(self) -> bool:
         """About to hit the iteration cap — extend if still making
@@ -499,7 +417,7 @@ class PenzerAgent:
             return False
         if not resource_ok or not self._trace:
             return False
-        return any(t["success"] for t in self._trace[-3:]) and not self._stuck()
+        return any(t["success"] for t in self._trace[-3:])
 
     # ------------------------------------------------------------------
     # Persistence: snapshot save/restore, trim, checkpoint
@@ -523,35 +441,80 @@ class PenzerAgent:
         if not isinstance(snapshot, dict):
             logger.warning("Restore received malformed snapshot payload of type %s; using defaults", type(snapshot).__name__)
             snapshot = {}
-        self._goal = snapshot.get("goal", self._goal)
-        self._run_id = snapshot.get("run_id", self._run_id)
-        self._iteration = snapshot.get("iteration", self._iteration)
+        if isinstance(snapshot.get("goal"), str):
+            self._goal = snapshot["goal"]
+        if isinstance(snapshot.get("run_id"), str):
+            self._run_id = snapshot["run_id"]
+        if isinstance(snapshot.get("memory_session_id"), str):
+            self._memory_session_id = snapshot["memory_session_id"]
+        if isinstance(snapshot.get("iteration"), int):
+            self._iteration = snapshot["iteration"]
         self._history_version = snapshot.get("history_version", self._history_version)
         self._resume_boundary_trace_len = snapshot.get("resume_boundary_trace_len", self._resume_boundary_trace_len)
         self._resume_boundary_history_len = snapshot.get("resume_boundary_history_len", self._resume_boundary_history_len)
-        self.history = snapshot.get("history", self.history)
-        self._trace = snapshot.get("trace", self._trace)
-        self._resume_state = snapshot.get("resume_state", self._resume_state)
+        if isinstance(snapshot.get("history"), list):
+            self.history = [item for item in snapshot["history"] if isinstance(item, dict)]
+        if isinstance(snapshot.get("trace"), list):
+            self._trace = [item for item in snapshot["trace"] if isinstance(item, dict)]
+        if isinstance(snapshot.get("resume_state"), dict):
+            self._resume_state = snapshot["resume_state"]
         self._belief = self._coerce_belief(snapshot.get("belief", self._belief), self._belief)
         self._done = bool(snapshot.get("done", self._done))
         self._failed = bool(snapshot.get("failed", self._failed))
         self._complexity_score = snapshot.get("complexity_score", self._complexity_score)
         self._is_complex_task = snapshot.get("is_complex_task", self._is_complex_task)
-        self._max_iter = snapshot.get("max_iter", self._max_iter)  # don't recompute — would discard any earned extension
-        self._matched_skills = snapshot.get("matched_skills", self._matched_skills)
-        self._last_matched_skills = snapshot.get("last_matched_skills", self._last_matched_skills)
+        if isinstance(snapshot.get("max_iter"), int):
+            self._max_iter = snapshot["max_iter"]  # don't recompute — would discard any earned extension
         self._system_prompt = snapshot.get("system_prompt", self._system_prompt)
         self._prompt_extra = snapshot.get("prompt_extra", self._prompt_extra)
         self._failures = snapshot.get("failures", self._failures)
         self._consec_errors = defaultdict(int, snapshot.get("consec_errors", dict(self._consec_errors)))
-        self._skill_plan = snapshot.get("skill_plan", self._skill_plan)
-        self._skill_steps = snapshot.get("skill_steps", self._skill_steps)
-        self._skill_done = set(snapshot.get("skill_done", list(self._skill_done)))
         self._working_mem = deque(snapshot.get("working_mem", list(self._working_mem)), maxlen=self._working_mem.maxlen)
-        self._novel_task = snapshot.get("novel_task", self._novel_task)
-        self._meta_skill_triggered = snapshot.get("meta_skill_triggered", self._meta_skill_triggered)
-        self._skill_gate_shown = snapshot.get("skill_gate_shown", self._skill_gate_shown)
         self._steps = snapshot.get("steps", self._steps)
+        context_checkpoint = snapshot.get("context_state")
+        if not isinstance(context_checkpoint, dict):
+            context_checkpoint = next(
+                (
+                    item.get("context_state")
+                    for item in reversed(load_checkpoints(self._run_id))
+                    if isinstance(item.get("context_state"), dict)
+                ),
+                None,
+            )
+        self._context_state = context.reconstruct_context(self, context_checkpoint)
+        for observation in get_observations(self._run_id, limit=25):
+            record = {
+                "execution_id": observation.get("execution_id", ""),
+                "tool": observation.get("tool_name", "tool"),
+                "status": observation.get("status", "unknown"),
+                "timestamp": observation.get("timestamp", ""),
+            }
+            if record["execution_id"] and not any(
+                existing.get("execution_id") == record["execution_id"]
+                for existing in self._context_state.observation_records
+            ):
+                self._context_state.observation_records.append(record)
+            result = str(observation.get("result", ""))[:500]
+            normalized_result = " ".join(result.casefold().split())
+            if observation.get("status") == "failed":
+                error = f"{record['tool']}: {result}"
+                if normalized_result and not any(
+                    normalized_result in " ".join(existing.casefold().split())
+                    for existing in self._context_state.errors
+                ):
+                    self._context_state.errors.append(error)
+            elif result:
+                important = f"{record['tool']}: {result}"
+                if normalized_result and not any(
+                    normalized_result in " ".join(existing.casefold().split())
+                    for existing in self._context_state.important_observations
+                ):
+                    self._context_state.important_observations.append(important)
+        self._context_state.observation_records = self._context_state.observation_records[-25:]
+        self._context_state.errors = context.retain_critical(self._context_state.errors)
+        self._context_state.important_observations = context.retain_critical(
+            self._context_state.important_observations
+        )
         if self._resume_state:
             set_execution_state({"state": self._resume_state})
 
@@ -565,14 +528,12 @@ class PenzerAgent:
                 "resume_boundary_history_len": self._resume_boundary_history_len,
                 "belief": self._belief, "done": self._done, "failed": self._failed,
                 "complexity_score": self._complexity_score, "is_complex_task": self._is_complex_task,
-                "max_iter": self._max_iter, "matched_skills": self._matched_skills,
-                "last_matched_skills": self._last_matched_skills, "system_prompt": self._system_prompt,
+                "max_iter": self._max_iter, "system_prompt": self._system_prompt,
+                "memory_session_id": self._memory_session_id,
                 "prompt_extra": self._prompt_extra,
                 "failures": self._failures, "consec_errors": dict(self._consec_errors),
-                "skill_plan": self._skill_plan, "skill_steps": self._skill_steps,
-                "skill_done": list(self._skill_done), "working_mem": list(self._working_mem),
-                "novel_task": self._novel_task, "meta_skill_triggered": self._meta_skill_triggered,
-                "skill_gate_shown": self._skill_gate_shown, "steps": self._steps,
+                "working_mem": list(self._working_mem), "steps": self._steps,
+                "context_state": self._context_state.checkpoint(),
             })
         except Exception as e:
             logger.error("Persist snapshot: %s", e)
@@ -584,15 +545,60 @@ class PenzerAgent:
         try:
             from datetime import datetime
             from session.memory import add_checkpoint
+            self._context_state.last_execution_state = dict(self._resume_state)
+            self._context_state.completed_actions = context.retain_critical([
+                str(item) for item in self._resume_state.get("completed_steps", [])
+            ])
+            self._context_state.pending_actions = context.retain_critical([
+                str(item) for item in self._resume_state.get("blocked_steps", [])
+            ])
             add_checkpoint({
-                "timestamp": datetime.now().isoformat(), "iteration": iteration, "goal": self._goal,
+                "timestamp": datetime.now().isoformat(), "run_id": self._run_id,
+                "iteration": iteration, "goal": self._goal,
                 "belief": self._belief["goal_progress"], "trace_len": len(self._trace), "resources": self._monitor.stats(),
+                "context_state": self._context_state.checkpoint(),
             })
+            self._persist_resume_snapshot()
         except Exception as e:
             logger.warning("Checkpoint failed at iter %d: %s", iteration, e)
 
     async def resume_last_task(self) -> str:
         snapshot = load_last_run()
+        snapshot_is_usable = (
+            isinstance(snapshot, dict)
+            and isinstance(snapshot.get("goal"), str)
+            and bool(snapshot["goal"].strip())
+            and isinstance(snapshot.get("history"), list)
+            and any(isinstance(item, dict) for item in snapshot["history"])
+            and not snapshot.get("done", False)
+        )
+        if (
+            not snapshot_is_usable
+            and LAST_RUN_PATH.exists()
+        ):
+            checkpoint = next(
+                (
+                    item for item in reversed(load_checkpoints())
+                    if item.get("status") == "in_progress"
+                    and isinstance(item.get("goal"), str)
+                    and isinstance(item.get("context_state"), dict)
+                ),
+                None,
+            )
+            if checkpoint:
+                goal = checkpoint["goal"]
+                iteration = checkpoint.get("iteration", 0)
+                snapshot = {
+                    "goal": goal,
+                    "run_id": checkpoint.get("run_id", ""),
+                    "iteration": iteration if isinstance(iteration, int) else 0,
+                    "max_iter": max(self._max_iter, (iteration if isinstance(iteration, int) else 0) + 8),
+                    "history": [{"role": "user", "content": goal}],
+                    "trace": [],
+                    "resume_state": checkpoint["context_state"].get("last_execution_state", {}),
+                    "context_state": checkpoint["context_state"],
+                    "done": False,
+                }
         if (
             not isinstance(snapshot, dict)
             or not isinstance(snapshot.get("goal"), str)
@@ -602,13 +608,19 @@ class PenzerAgent:
             or snapshot.get("done", False)
         ):
             return "No interrupted task to resume."
+        reconstruction_count = self._context_reconstruction_count
         self._reset()
         self._restore_snapshot(snapshot)
-        if self._matched_skills:
-            by_name = {s.name: s for s in self.core_skills}
-            self._active_skills = [by_name[n] for n in self._matched_skills if n in by_name]
-            if self._active_skills:
-                self._orchestrate_skills()
+        self._context_reconstruction_count = reconstruction_count + 1
+        scope_token = set_memory_scope(make_scope(
+            task=self._goal, session_id=self._memory_session_id
+        ))
+        try:
+            return await self._resume_restored_task()
+        finally:
+            reset_memory_scope(scope_token)
+
+    async def _resume_restored_task(self) -> str:
         self._run_start_time = time.time()
         self._tokens_before_run = getattr(self.llm, "token_estimate", 0)
         self._resume_boundary_trace_len = len(self._trace)
@@ -644,6 +656,16 @@ class PenzerAgent:
     async def run(self, user_input: str) -> str:
         self._reset()
         self._goal             = user_input
+        self._context_state.objective = user_input
+        scope_token = set_memory_scope(make_scope(
+            task=user_input, session_id=self._memory_session_id
+        ))
+        try:
+            return await self._run_with_memory_scope(user_input)
+        finally:
+            reset_memory_scope(scope_token)
+
+    async def _run_with_memory_scope(self, user_input: str) -> str:
         self._bootstrap_plan(user_input)
         self._mark_plan_step("understand_goal", "running", "collecting context")
         self._complexity_score = score_complexity(user_input)
@@ -658,73 +680,35 @@ class PenzerAgent:
         if historical_estimate and historical_estimate > self._max_iter:
             self._max_iter = historical_estimate
         self.history.append({"role": "user", "content": user_input})
-        self._safe_status("Memory: retrieving relevant context…")
-        remember_user_facts(user_input)
-        past_memory  = get_relevant_memories(user_input, n=5, deep=self._is_complex_task)
-        past_mortems = get_post_mortems(user_input, n=2)
-        self._task_insights     = get_insights(user_input, n=3)
-        self._past_trajectories = get_similar_trajectories(user_input, n=2)
-        episode_replay = get_episode_replay(user_input, n=3) if self._is_complex_task else ""
-        self._emit_activity(
-            "memory", "Memory retrieval",
-            message="Loaded historical memory and past experience." if (past_memory or past_mortems or self._task_insights or self._past_trajectories or episode_replay) else "No historical memory retrieved.",
-            status="success",
-            details={"past_memory": bool(past_memory), "past_mortems": len(past_mortems),
-                      "insights": len(self._task_insights), "trajectories": len(self._past_trajectories),
-                      "episode_replay": bool(episode_replay)},
-        )
-        self._safe_status("Skills: matching available capabilities…")
-        matched_core = self._match_core_skills(user_input)
-        self._active_skills = matched_core
-        self._matched_skills = [s.name for s in self._active_skills]
-        self._emit_activity(
-            "skill", "Skill matching",
-            message="Matched at least one skill." if self._matched_skills else "No skills matched initially.",
-            status="success",
-            details={"matched_skills": self._matched_skills, "matched_core": [s.name for s in matched_core]},
-        )
-        self._last_matched_skills = self._matched_skills
-        self._novel_task          = not bool(self._matched_skills)
-        self._mark_plan_step("understand_goal", "done", "context collected")
-        self._mark_plan_step("choose_method", "running", "selecting next action")
-        if self._active_skills:
-            self._orchestrate_skills()
-        skills_hint = (
-            f"Suggested skills (best-guess from task wording, not exhaustive): {', '.join(self._matched_skills)}\n"
-            "Follow their merged SKILL PLAN if they fit. If a different core skill below is actually the better match, "
-            "use that instead and report it via \"skill_used\".\n"
-        ) if self._matched_skills else (
-            "No skill was suggested by the initial match — check the full CORE SKILLS list yourself before assuming none apply; "
-            "report any skill you use via \"skill_used\".\n"
-        )
-        active_skill_names = {skill.name for skill in self._active_skills}
-        other_skills = [skill for skill in self.core_skills if skill.name not in active_skill_names]
-        if other_skills:
-            skills_hint += "Available core skill catalog (detailed procedures follow for matched skills):\n"
-            skills_hint += "".join(
-                f"- {skill.name}: {skill.description}\n" for skill in other_skills
-            )
-        insight_hint = ""
-        if self._task_insights:
-            insight_hint += "\n## Recalled Insights\n" + "".join(f"- {i['insight']}\n" for i in self._task_insights)
-        if self._past_trajectories:
-            insight_hint += "\n## Similar Past Runs\n" + "".join(f"- {t['event']} -> {t['outcome']}\n" for t in self._past_trajectories)
-        if episode_replay:
-            insight_hint += f"\n{episode_replay}\n"
-        mortem_hint = ""
-        if past_mortems:
-            mortem_hint = "\n## Past Experience\n" + "".join(
-                f"  [{pm['task_type']}] Worked: {pm['what_worked']} | Failed: {pm['what_failed']} | Next: {pm['next_time']}\n" for pm in past_mortems)
-        prompt_skills = self._active_skills
-        self._prompt_extra = skills_hint + insight_hint + mortem_hint
-        self._system_prompt = build_system_prompt(
-            core_skills=prompt_skills, memory_context=past_memory,
-            extra=self._prompt_extra, goal=user_input, plugin_tools=self.get_plugin_tool_descriptions(),
-        )
         self._resume_state = {
             "goal": user_input, "current_step": "Start", "completed_steps": [], "blocked_steps": [],
             "next_action": "Reason about the next tool call", "needs_confirmation": False, "confirmation_reason": "",
         }
+        self._safe_status("Memory: retrieving relevant context…")
+        remember_user_facts(user_input)
+        past_memory = self._get_context_memory()
+        has_memory_hits = any(
+            heading in past_memory
+            for heading in (
+                "## Stored Facts", "## Memory", "## Relevant Memory",
+                "## Relevant Insights", "## Previous Experience",
+                "## Previous Experiences",
+            )
+        )
+        self._emit_activity(
+            "memory", "Memory retrieval",
+            message="Loaded relevant memory and scope context." if has_memory_hits else "No historical memory retrieved.",
+            status="success",
+            details={"past_memory": has_memory_hits},
+        )
+        self._mark_plan_step("understand_goal", "done", "context collected")
+        self._mark_plan_step("choose_method", "running", "selecting next action")
+        self._system_prompt = build_system_prompt(
+            extra=self._prompt_extra, plugin_tools=self.get_plugin_tool_descriptions(),
+        )
+        self._tool_context_text = json.dumps(
+            self.get_plugin_tool_descriptions(), ensure_ascii=False
+        )
         set_execution_state({"state": self._resume_state})
         self._persist_resume_snapshot()
         self._belief["goal_progress"] = "in_progress"
@@ -739,10 +723,6 @@ class PenzerAgent:
         resume_last_task() can pick it back up."""
         self._flush_steps()
         try:
-            if self._skills_dirty:
-                data = load_all_skills()
-                self.core_skills = data["core"]
-                self.gen_skills = []
             if self._trace:
                 tool_seq = " -> ".join(t["tool"] for t in self._trace)
                 outcome  = "success" if any(t["success"] for t in self._trace) else "failure"
@@ -751,14 +731,14 @@ class PenzerAgent:
                                    iterations_used=self._iteration + 1)
             if self._done:
                 clear_last_run()
+                mark_checkpoints_completed(self._run_id)
             if get_activity_timeline() is not None:
                 self._emit_activity("summary", "Run summary",
                     message="Completed successfully." if self._done else "Run finished with partial progress.",
                     status="success",
-                    details={"iterations": self._iteration + 1, "tools_used": len(self._trace), "skills_matched": len(self._matched_skills)})
+                    details={"iterations": self._iteration + 1, "tools_used": len(self._trace)})
             # Evaluate completion whenever any tool ran at all — not just
             # past COMPLEX_THRESHOLD. A single-tool bad answer (e.g. the
-            # model reciting a matched skill's own step description
             # instead of using the tool result) deserves the same honest
             # "[Note: incomplete]" flag a multi-tool one gets; gating this
             # on trace length let short-but-wrong answers through silently.
@@ -798,6 +778,8 @@ class PenzerAgent:
         reason = self._last_llm_error or "error"
         if reason == "timeout":
             return "⏱️ LLM request timed out. No tool was executed."
+        if reason == "context_budget":
+            return "Context budget is too small for this model request. Reduce context or configure PENZER_CONTEXT_WINDOW."
         if reason in {"error", "llm_error"}:
             return "LLM request failed. Try again in a moment."
         if reason == "connection":
@@ -833,19 +815,11 @@ class PenzerAgent:
             "reasoning": text, "tools": [{"tool": c.get("name", ""), "args": c.get("arguments", {})} for c in calls],
         })})
 
-    def _maybe_show_skill_gate(self) -> None:
-        if not self._matched_skills and not self._skill_gate_shown:
-            self._skill_gate_shown = True
-            self.history.append({"role": "user", "content": "[Skill gate] No skills matched. Check YOUR SKILLS first."})
-
     def _check_stop_conditions(self, i: int) -> str | None:
         return loop.check_stop_conditions(self, i)
 
     async def _pre_iteration_tasks(self, i: int) -> None:
         await loop.pre_iteration_tasks(self, i)
-
-    def _apply_belief_updates(self, r: dict) -> None:
-        loop.apply_belief_updates(self, r)
 
     def _looks_like_malformed_tool_payload(self, text: str) -> bool:
         stripped = text.strip()
@@ -978,52 +952,6 @@ class PenzerAgent:
             self.history.append({"role": "user", "content": f"Goal: {self._goal}\nGive final answer or call next tool."})
         return None, empty
 
-    async def _handle_stuck(self) -> str | None:
-        """Stuck confirmed: surface a partial finding if one exists, else
-        ask the model to diagnose+redirect and inject that into context."""
-        self._failures += 1
-        self._mark_plan_step("choose_method", "failed", "stuck_detected")
-        self._record_step("recovery", f"Stuck detected (attempt {self._failures}/{MAX_FAILURES}) — looking for a way forward.")
-        partial = self._find_partial_result()
-        if partial:
-            self._done = True
-            self._belief["goal_progress"] = "complete"
-            self._record_step("final_answer", partial[:200], reason="partial_result", partial_result=True)
-            self._persist_all()
-            return partial
-        if self._failures >= MAX_FAILURES:
-            self._failed = True
-            self._belief["goal_progress"] = "failed"
-            self._track_recovery_step("Giving up after max failed attempts.", "max_failures")
-            self._persist_all()
-            return "Stuck after max attempts"
-        diagnosis = await self._reflect()
-        self.history.append({"role": "user", "content": f"[Recovery] {diagnosis}"})
-        self._track_recovery_step(diagnosis[:200], "reflect_recovery")
-        return None
-
-    def _filter_by_confidence(self, calls: list) -> list:
-        """FIX #8: Tool-specific confidence thresholds instead of hardcoded 0.5"""
-        tool_thresholds = {
-            "terminal": 0.3,      # Read-only terminal is safe
-            "browser": 0.4,       # Browser is safer
-            "file_editor": 0.6,   # File writes need higher confidence
-            "run_bash": 0.4,      # Bash scripts are moderate risk
-            "run_python": 0.5,    # Python execution moderate
-            "memory": 0.3,        # Memory ops are safe
-        }
-        filtered = []
-        for c in calls:
-            tool_name = c["name"]
-            threshold = tool_thresholds.get(tool_name, 0.5)
-            conf = execution.tool_confidence(self, tool_name, c.get("arguments", {}))
-            if conf < threshold:
-                self.history.append({"role": "tool", "tool_call_id": c.get("id", c["name"]),
-                                      "content": f"[Skipped] {tool_name} confidence {conf:.0%} < {threshold:.0%} threshold. Try different approach."})
-            else:
-                filtered.append(c)
-        return filtered
-
     def _extract_ip_answer(self, user_input: str, result: str) -> str | None:
         q = (user_input or "").lower()
         if not any(key in q for key in ("ip address", "ip adress", "my ip", "public ip", "what is my ip")):
@@ -1137,14 +1065,95 @@ class PenzerAgent:
             self._trace.append({"step": i, "tool": name, "args": c.get("arguments", {}), "result": str(raw)[:300],
                                  "success": ok, "error_type": etype, "elapsed_sec": elapsed})
             action_desc = self._fmt_action(name, c.get("arguments", {}))
-            self._resume_state["current_step"] = action_desc
-            self._resume_state["completed_steps"] = (self._resume_state.get("completed_steps", []) + [action_desc])[-25:]
-            self._resume_state["next_action"] = "Continue to the next step if needed"
+            execution_id = (
+                f"{self._run_id}:{c.get('id') or f'{i}:{index}:{name}'}"
+            )
+            observation = append_observation(
+                run_id=self._run_id,
+                execution_id=execution_id,
+                tool_name=name,
+                status="ok" if ok else "failed",
+                result=raw,
+                args=c.get("arguments", {}),
+                task=self._goal,
+            )
+            self._context_state.observation_records.append({
+                "execution_id": execution_id,
+                "tool": name,
+                "status": "ok" if ok else "failed",
+                "timestamp": observation["timestamp"],
+                "persistence_id": observation["id"],
+            })
+            self._context_state.observation_records = self._context_state.observation_records[-25:]
+            if ok:
+                observation_summary = f"{name}: {str(raw)[:500]}"
+                if observation_summary not in self._context_state.important_observations:
+                    self._context_state.important_observations.append(observation_summary)
+                if action_desc not in self._context_state.completed_actions:
+                    self._context_state.completed_actions.append(action_desc)
+            else:
+                error_summary = f"{name}: {etype or 'ERROR'}: {str(raw)[:500]}"
+                if error_summary not in self._context_state.errors:
+                    self._context_state.errors.append(error_summary)
+            self._context_state.status = "in_progress"
+            self._context_state.current_state = "tool_failed" if not ok else "tool_completed"
+            self._context_state.important_observations = context.retain_critical(
+                self._context_state.important_observations
+            )
+            self._context_state.errors = context.retain_critical(
+                self._context_state.errors
+            )
+            self._context_state.completed_actions = context.retain_critical(
+                self._context_state.completed_actions
+            )
             if not ok:
-                self._resume_state["blocked_steps"] = (self._resume_state.get("blocked_steps", []) + [action_desc])[-25:]
+                decision = f"Tool {name} failed; preserve the error observation for recovery."
+                if decision not in self._context_state.decisions:
+                    self._context_state.decisions.append(decision)
+                self._context_state.decisions = context.retain_critical(
+                    self._context_state.decisions
+                )
+            filepath = (c.get("arguments") or {}).get("filepath")
+            if filepath and str(filepath) not in self._context_state.relevant_files:
+                self._context_state.relevant_files.append(str(filepath))
+                self._context_state.relevant_files = context.retain_critical(
+                    self._context_state.relevant_files
+                )
+            self._resume_state["current_step"] = action_desc
+            if ok:
+                completed_steps = self._resume_state.get("completed_steps", [])
+                if not isinstance(completed_steps, list):
+                    logger.warning("Ignoring malformed completed_steps in execution state")
+                    completed_steps = []
+                if action_desc not in completed_steps:
+                    completed_steps.append(action_desc)
+                self._resume_state["completed_steps"] = context.retain_critical(
+                    completed_steps
+                )
+                blocked_steps = self._resume_state.get("blocked_steps", [])
+                if not isinstance(blocked_steps, list):
+                    logger.warning("Ignoring malformed blocked_steps in execution state")
+                    blocked_steps = []
+                self._resume_state["blocked_steps"] = [
+                    item for item in blocked_steps if item != action_desc
+                ]
+                self._resume_state["blocked_steps"] = context.retain_critical(
+                    self._resume_state["blocked_steps"]
+                )
+            else:
+                blocked_steps = self._resume_state.get("blocked_steps", [])
+                if not isinstance(blocked_steps, list):
+                    logger.warning("Ignoring malformed blocked_steps in execution state")
+                    blocked_steps = []
+                if action_desc not in blocked_steps:
+                    blocked_steps.append(action_desc)
+                self._resume_state["blocked_steps"] = context.retain_critical(
+                    blocked_steps
+                )
+            self._resume_state["next_action"] = "Continue to the next step if needed"
+            self._context_state.last_execution_state = dict(self._resume_state)
+            self._context_state.pending_actions = [self._resume_state["next_action"]]
             self._consec_errors[name] = 0 if ok else self._consec_errors[name] + 1
-            for skill in self._skills_for_tool(name):
-                update_skill_metric(skill.name, ok)
             self._update_belief(name, c.get("arguments", {}), str(raw), ok)
             self._update_working_memory(name, str(raw), ok)
             self._mark_plan_step("execute", "done" if ok else "blocked", f"{name}:{'success' if ok else 'failed'}")
@@ -1152,12 +1161,20 @@ class PenzerAgent:
                 self._mark_plan_step("verify", "running", f"verify:{name}")
             elif ok:
                 self._mark_plan_step("verify", "done", "not required")
-            if ok and self._skill_plan:
-                self._mark_skill_step_done(name)
             if ok and name == "terminal" and await execution.maybe_auto_create_plugin(self):
                 self.history.append({"role": "user", "content": "[Auto-plugin] Repeated terminal workflow detected; created a reusable plugin tool."})
-            self.history.append({"role": "tool", "tool_call_id": c.get("id", name),
-                                  "content": self._fmt_tool_output(name, c.get("arguments", {}), raw, ok, elapsed)})
+            verdict = self._guard.observe(name, c.get("arguments", {}), raw)
+            tool_content = self._fmt_tool_output(name, c.get("arguments", {}), raw, ok, elapsed)
+            if verdict.note:
+                tool_content += "\n" + verdict.note
+            self.history.append({"role": "tool", "tool_call_id": c.get("id", name), "content": tool_content})
+            if verdict.stop:
+                self._failed = True
+                self._belief["goal_progress"] = "failed"
+                self.history.append({"role": "assistant", "content": verdict.reason})
+                self._record_step("give_up", verdict.reason, reason="loop_guard", stop_reason="repeated identical step")
+                self._persist_all()
+                return verdict.reason
             self._record_step("tool_result", f"{name} {'done' if ok else 'failed'} ({elapsed}s): {self._brief(raw)[:100]}",
                                tool=name, success=ok, elapsed_sec=elapsed)
 
@@ -1257,23 +1274,44 @@ class PenzerAgent:
         provider = str(getattr(self.llm, "provider", "LLM"))
         model = str(getattr(self.llm, "model_name", "model"))
         model_label = model if len(model) <= 48 else model[:45] + "..."
-        request = asyncio.create_task(self.llm.chat(
-            system=self._system_prompt,
-            messages=self._msgs(step),
-            max_tokens=256 if not self._is_complex_task else 1536,
-        ))
         started = time.monotonic()
         self._safe_status(f"LLM request: {provider} / {model_label}")
+        request = None
         try:
+            messages = self._msgs(step)
+            self._context_invocation_metrics.append(
+                dict(self._context_metrics)
+            )
+            output_reserve = int(
+                getattr(self, "_context_metrics", {}).get("output_reservation", 2048)
+            )
+            request = asyncio.create_task(self.llm.chat(
+                system=self._system_prompt,
+                messages=messages,
+                max_tokens=output_reserve,
+            ))
             while not request.done():
                 try:
                     await asyncio.wait_for(asyncio.shield(request), timeout=1.0)
                 except asyncio.TimeoutError:
                     elapsed = int(time.monotonic() - started)
                     self._safe_status(f"LLM request active: {provider} · {elapsed}s")
-            return request.result()
+            response = request.result()
+            usage = getattr(getattr(self.llm, "model", None), "last_usage", None) or {}
+            prompt_tokens = (
+                usage.get("prompt_tokens")
+                or usage.get("input_tokens")
+                or usage.get("promptTokenCount")
+            )
+            if isinstance(prompt_tokens, int):
+                metrics = getattr(self, "_context_metrics", {})
+                metrics["actual_prompt_tokens"] = prompt_tokens
+                if self._context_invocation_metrics:
+                    self._context_invocation_metrics[-1]["actual_prompt_tokens"] = prompt_tokens
+            return response
         except asyncio.CancelledError:
-            request.cancel()
+            if request is not None:
+                request.cancel()
             raise
 
     async def _llm_with_retry(self, step: int, max_attempts: int = LLM_MAX_RETRIES) -> dict | None:
@@ -1315,6 +1353,11 @@ class PenzerAgent:
                     return None
                     
             except Exception as e:
+                if isinstance(e, context.ContextBudgetExceeded):
+                    self._last_llm_error = "context_budget"
+                    self._record_step("context_budget", str(e), reason="context_budget")
+                    self._persist_all()
+                    return None
                 err = str(e).lower()
                 normalized_error_type = type(e).__name__.lower().replace("_", "")
                 is_rate_limited = (
@@ -1355,6 +1398,15 @@ class PenzerAgent:
     def _bounded_history(self) -> list[dict]:
         return context.bounded_history(self)
 
+    def get_context_metrics(self) -> dict:
+        """Return context compilation metadata for diagnostics."""
+        metrics = dict(getattr(self, "_context_metrics", {}) or {})
+        metrics["reconstruction_count"] = getattr(self, "_context_reconstruction_count", 0)
+        metrics["compaction_count"] = getattr(self, "_context_compaction_count", 0)
+        metrics["retrieval_count"] = getattr(self, "_context_retrieval_count", 0)
+        metrics["cached_memory_retrievals"] = getattr(self, "_context_cached_memory_retrievals", 0)
+        return metrics
+
     # ------------------------------------------------------------------
     # Tool dispatch delegates -> execution.py (kept out of this file
     # because it's a distinct concern, not because it needs its own class)
@@ -1383,6 +1435,35 @@ class PenzerAgent:
 
     def _is_timeout(self, r: Any) -> bool:
         return bool(re.match(r"^Timeout after \d+s$", str(r).strip()))
+
+    def _get_context_memory(self) -> str:
+        recent_context = [
+            *self._context_state.important_observations[-2:],
+            *self._context_state.errors[-2:],
+        ]
+        next_action = str(self._resume_state.get("next_action", ""))
+        query = "\n".join(
+            [self._goal, next_action, *recent_context]
+        ).strip()
+        key = " ".join(query.lower().split())
+        if key in self._context_memory_cache:
+            self._context_cached_memory_retrievals += 1
+            return self._context_memory_cache[key]
+        memory = MemoryManager().get_context(
+            query, n=3, deep=False, max_chars=1500
+        ) if query else ""
+        self._context_memory_cache[key] = memory
+        if len(self._context_memory_cache) > 32:
+            self._context_memory_cache.pop(next(iter(self._context_memory_cache)))
+        self._context_retrieval_count += 1
+        if memory:
+            fingerprint = hashlib.sha256(memory.encode("utf-8")).hexdigest()[:16]
+            if fingerprint not in self._context_state.retrieved_memory_ids:
+                self._context_state.retrieved_memory_ids.append(fingerprint)
+                self._context_state.retrieved_memory_ids = context.retain_critical(
+                    self._context_state.retrieved_memory_ids
+                )
+        return memory
 
     def _categorize_error(self, result: Any) -> str:
         s = str(result)
@@ -1438,20 +1519,20 @@ class PenzerAgent:
                 if data.get("cwd"):
                     context_lines.append(f"Working directory: {data['cwd']}")
                 if output:
-                    context_lines.append(f"Output:\n{output[:1200]}")
-                    if len(output) > 1200:
+                    context_lines.append(f"Output:\n{output[:8000]}")
+                    if len(output) > 8000:
                         context_lines.append("[stdout truncated for context]")
                 if stderr:
-                    context_lines.append(f"Errors:\n{stderr[:1200]}")
-                    if len(stderr) > 1200:
+                    context_lines.append(f"Errors:\n{stderr[:8000]}")
+                    if len(stderr) > 8000:
                         context_lines.append("[stderr truncated for context]")
                 return f"{hdr}\n" + "\n".join(context_lines)
             raw_str = str(raw).strip()
             lines = raw_str.splitlines()
             if not lines:
                 return f"{hdr}\n(no output)"
-            preview = "\n".join(lines[:5])[:250]
-            omitted_lines = len(lines) - 5
+            preview = "\n".join(lines[:200])[:8000]
+            omitted_lines = len(lines) - 200
             omitted_chars = len(raw_str) - len(preview)
             tail_parts = []
             if omitted_lines > 0:
@@ -1464,7 +1545,7 @@ class PenzerAgent:
             structured = self._parse_structured_result(str(raw))
             if isinstance(structured, dict):
                 data = structured.get("data", structured)
-                return f"{hdr}\n{json.dumps(data, ensure_ascii=False, default=str)[:5000]}"
+                return f"{hdr}\n{json.dumps(data, ensure_ascii=False, default=str)[:12000]}"
         if name in ("file_editor", "memory") and args.get("action") in ("write", "create", "delete", "replace", "store"):
             return f"{hdr}\nDone"
         return f"{hdr}\n{self._brief(raw)}"
@@ -1478,8 +1559,8 @@ class PenzerAgent:
             data = d.get("data") if isinstance(d.get("data"), dict) else d
             for k in ("output", "content", "stdout", "result", "text"):
                 if k in data:
-                    return str(data[k])[:250]
-        return s[:250] + f" … [{len(s)-250} more]" if len(s) > 250 else s
+                    return str(data[k])[:4000]
+        return s[:4000] + f" … [{len(s)-4000} more]" if len(s) > 4000 else s
 
     # ------------------------------------------------------------------
     # Session lifecycle / metrics
@@ -1498,8 +1579,9 @@ class PenzerAgent:
             "status": "done" if self._done else "failed" if self._failed else "running",
             "belief": self._belief["goal_progress"], "complexity": round(self._complexity_score, 2),
             "max_iter": self._max_iter, "tools_called": len(self._trace),
-            "success_count": sum(1 for t in self._trace if t["success"]), "active_skills": self._matched_skills,
-            "working_mem": list(self._working_mem), "insights_used": len(self._task_insights),
+            "success_count": sum(1 for t in self._trace if t["success"]),
+            "working_mem": list(self._working_mem),
+            "insights_used": len(self._context_state.retrieved_memory_ids),
             "recent_steps": [s["description"] for s in recent_steps],
             "latest_step_reason": latest.get("reason") if latest else None,
             "latest_step_stop_reason": latest.get("stop_reason") if latest else None,

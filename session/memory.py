@@ -13,7 +13,6 @@ Split (this pass) out of a single memory.py into:
   session/memory_graph.py      # graph subsystem
 
 Owns, in addition to re-exporting the above:
-  - skill metrics (per-tool success-rate tracking)
   - checkpoints
   - the structured step log
   - scheduled episodic -> semantic consolidation
@@ -42,7 +41,9 @@ written in the same run).
 """
 import json
 import logging
+import os
 from datetime import datetime
+from . import memory_storage as _storage
 
 from .memory_storage import (  # noqa: F401  (re-exported for callers)
     MEMORY_DIR,
@@ -102,11 +103,36 @@ from .memory_graph import (  # noqa: F401  (re-exported for callers)
     get_graph_context,
     prune_invalidated_edges,
 )
+from .memory_scope import (
+    current_scope,
+    make_scope,
+    memory_scope,
+    reset_memory_scope,
+    scope_for,
+    scope_visible,
+    set_memory_scope,
+)
 
 logger = logging.getLogger(__name__)
 
 MAX_CHECKPOINTS = 5
 MAX_STEPS       = 500  # persisted step log, across all runs (see append_steps/get_steps)
+
+
+def _compact_context(blocks: list[str], max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    text = "\n\n".join(blocks)
+    if len(text) <= max_chars:
+        return text
+    marker = "\n[truncated]"[:max_chars]
+    if max_chars <= len(marker):
+        return marker
+    limit = max(0, max_chars - len(marker))
+    prefix = text[:limit]
+    if "\n" in prefix:
+        prefix = prefix.rsplit("\n", 1)[0]
+    return prefix + marker
 
 
 class MemoryManager:
@@ -126,11 +152,13 @@ class MemoryManager:
                           iterations_used=iterations_used)
         return {"event": event, "outcome": outcome, "task_type": task_type, "importance": importance}
 
-    def remember_fact(self, key: str, value: object) -> dict:
+    def remember_fact(
+        self, key: str, value: object, scope_level: str | None = None
+    ) -> dict:
         if not key:
             raise ValueError("Memory fact key cannot be empty")
-        kv_store(str(key), value)
-        return {"key": str(key), "value": value}
+        kv_store(str(key), value, scope_level=scope_level)
+        return {"key": str(key), "value": value, "scope": scope_level}
 
     def remember_semantic(self, pattern: str, confidence: float = 0.6) -> dict:
         remember_semantic(pattern, confidence=confidence)
@@ -162,36 +190,54 @@ class MemoryManager:
             deduped.append(item)
         return deduped
 
-    def get_context(self, query: str, n: int = 5, deep: bool = False) -> str:
+    def get_context(
+        self, query: str, n: int = 5, deep: bool = False, max_chars: int = 2400
+    ) -> str:
         if not query:
             return ""
         self._last_query = query
-        blocks: list[str] = []
+        scope = current_scope()
+        blocks: list[str] = [
+            "## Active Memory Scope\n"
+            f"- Project: {scope.get('project_label', 'current project')}\n"
+            f"- Task: {scope.get('task_id', '')[:8] or 'current task'}"
+        ]
 
-        kv_facts = get_relevant_kv_facts(query, n=max(2, n))
-        recent_facts = kv_list()
-        fact_entries = self._dedupe([
-            {"key": f.get("key"), "value": f.get("value")} for f in kv_facts
-        ] + [{"key": k, "value": v} for k, v in recent_facts.items()])
+        kv_facts = get_relevant_kv_facts(query, n=n)
+        fact_entries = self._dedupe(
+            [{"key": f.get("key"), "value": f.get("value")} for f in kv_facts]
+        )
         if fact_entries:
             lines = []
             for fact in fact_entries[:n]:
                 lines.append(f"- {fact.get('key')}: {fact.get('value')}")
             blocks.append("## Stored Facts\n" + "\n".join(lines))
 
-        semantic_hits = semantic_search(query, n=max(2, n))
-        if semantic_hits:
-            lines = []
-            for item in self._dedupe(semantic_hits)[:n]:
-                text = item.get("pattern") or item.get("event") or "related memory"
-                lines.append(f"- {text}")
-            blocks.append("## Semantic Memory\n" + "\n".join(lines))
-
         memories = get_relevant_memories(query, n=n, deep=deep)
         if memories and memories.strip():
-            blocks.append("## Relevant Memories\n" + memories.strip())
+            blocks.append(memories.strip())
+        post_mortems = get_post_mortems(query, n=min(2, n))
+        if post_mortems:
+            lines = [
+                f"- [{item['task_type']}] Worked: {item['what_worked']} "
+                f"| Avoid: {item['what_failed']} | Next: {item['next_time']}"
+                for item in post_mortems
+            ]
+            blocks.append("## Previous Experience\n" + "\n".join(lines))
+        if deep:
+            replay = get_episode_replay(query, n=min(2, n))
+            if replay:
+                blocks.append(replay)
+        else:
+            episodes = get_similar_trajectories(query, n=min(2, n))
+            if episodes:
+                blocks.append(
+                    "## Previous Experiences\n" + "\n".join(
+                        f"- {item['event']} -> {item['outcome']}" for item in episodes
+                    )
+                )
 
-        return "\n\n".join(blocks)
+        return _compact_context(blocks, max_chars=max_chars)
 
     def get_summary(self) -> dict:
         data = _load()
@@ -220,41 +266,75 @@ class MemoryManager:
             _save(data)
 
 
-# -- Skill metrics -------------------------------------------------------
-def _normalize_skill_metric(m) -> dict:
-    """
-    Coerce whatever is already on disk for a skill into the
-    {"uses", "successes"} shape. Handles: missing entry, a bare int
-    (legacy "count"-only schema), or a dict missing one of the keys.
-    """
-    if isinstance(m, dict):
-        return {"uses": m.get("uses", 0), "successes": m.get("successes", 0)}
-    if isinstance(m, (int, float)):
-        return {"uses": int(m), "successes": 0}
-    return {"uses": 0, "successes": 0}
-
-
-def update_skill_metric(skill_name: str, success: bool) -> None:
+# -- Observations ---------------------------------------------------------
+def append_observation(
+    *,
+    run_id: str,
+    execution_id: str,
+    tool_name: str,
+    status: str,
+    result: object,
+    args: object | None = None,
+    task: str = "",
+) -> dict:
+    """Persist the original tool result and return a bounded context record."""
+    now = datetime.now().isoformat()
+    record = {
+        "id": execution_id,
+        "run_id": run_id,
+        "execution_id": execution_id,
+        "tool_name": tool_name,
+        "status": status,
+        "timestamp": now,
+        "task": task[:200],
+        "args": args,
+        "result": result,
+    }
     with _lock():
-        data = _load()
-        m = _normalize_skill_metric(data["skill_metrics"].get(skill_name))
-        m["uses"] += 1
-        if success:
-            m["successes"] += 1
-        data["skill_metrics"][skill_name] = m
-        _save(data, sections=("skill_metrics",), write_legacy=False)
+        path = _storage.MEMORY_DIR / "observations.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as stream:
+            if os.name == "posix":
+                os.fchmod(stream.fileno(), 0o600)
+            stream.write(json.dumps(record, cls=_storage.SetEncoder, ensure_ascii=False))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    return record
 
 
-def get_skill_metric(skill_name: str) -> dict:
-    """
-    agent.py's `_tool_confidence` imports this and calls it every time a
-    tool is scored.
-    """
-    data = _load()
-    m = _normalize_skill_metric(data["skill_metrics"].get(skill_name))
-    uses = m["uses"]
-    success_rate = min(1.0, m["successes"] / uses) if uses else 0.5  # neutral prior
-    return {"uses": uses, "successes": m["successes"], "success_rate": success_rate}
+def get_observation(execution_id: str) -> dict | None:
+    path = _storage.MEMORY_DIR / "observations.jsonl"
+    if not path.exists():
+        return None
+    result = None
+    with _lock(), path.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                logger.warning("Skipping malformed observation line %d: %s", line_number, exc)
+                continue
+            if str(record.get("execution_id", "")) == execution_id:
+                result = record
+    return result
+
+
+def get_observations(run_id: str | None = None, limit: int = 25) -> list[dict]:
+    path = _storage.MEMORY_DIR / "observations.jsonl"
+    if not path.exists():
+        return []
+    records = []
+    with _lock(), path.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                logger.warning("Skipping malformed observation line %d: %s", line_number, exc)
+                continue
+            if run_id is None or record.get("run_id") == run_id:
+                records.append(record)
+    return records[-max(1, limit):]
 
 
 # -- Checkpoints -----------------------------------------------------------
@@ -263,10 +343,32 @@ def add_checkpoint(checkpoint: dict) -> None:
         data = _load()
         checkpoint = dict(checkpoint)
         checkpoint.setdefault("timestamp", datetime.now().isoformat())
+        checkpoint.setdefault("status", "in_progress")
         data["checkpoints"].append(checkpoint)
         if len(data["checkpoints"]) > MAX_CHECKPOINTS:
             data["checkpoints"] = data["checkpoints"][-MAX_CHECKPOINTS:]
         _save(data, sections=("checkpoints",), write_legacy=False)
+
+
+def load_checkpoints(run_id: str | None = None) -> list[dict]:
+    checkpoints = _load().get("checkpoints", [])
+    if run_id:
+        checkpoints = [
+            item for item in checkpoints if item.get("run_id") == run_id
+        ]
+    return list(checkpoints)
+
+
+def mark_checkpoints_completed(run_id: str) -> None:
+    with _lock():
+        data = _load()
+        changed = False
+        for checkpoint in data.get("checkpoints", []):
+            if checkpoint.get("run_id") == run_id:
+                checkpoint["status"] = "completed"
+                changed = True
+        if changed:
+            _save(data, sections=("checkpoints",), write_legacy=False)
 
 
 # -- Step Log (structured, retrievable "what is the agent doing") -----------
@@ -385,15 +487,19 @@ async def consolidate_memory(llm) -> None:
     import asyncio
 
     data = _load()
-    if not data["episodic"]:
+    scoped_episodes = [
+        ep for ep in data["episodic"]
+        if scope_visible(ep.get("scope"))
+    ]
+    if not scoped_episodes:
         return
 
     clusters: dict[str, list] = {}
-    for ep in data["episodic"]:
+    for ep in scoped_episodes:
         tt = ep.get("task_type", "general")
         clusters.setdefault(tt, []).append(ep)
 
-    consolidated_events = set()
+    consolidated_events: set[str] = set()
     for task_type, episodes in clusters.items():
         if len(episodes) < 3:
             continue
@@ -418,7 +524,10 @@ async def consolidate_memory(llm) -> None:
                 remember_semantic(pattern, confidence=0.6)
                 for ep in episodes[:8]:
                     if ep.get("importance", 0.5) < 0.7:
-                        consolidated_events.add(ep["event"])
+                        consolidated_events.add(json.dumps(
+                            [ep["event"], ep.get("timestamp"), ep.get("scope")],
+                            sort_keys=True,
+                        ))
         except Exception as e:
             logger.debug("Consolidation failed for %s: %s", task_type, e)
 
@@ -427,7 +536,10 @@ async def consolidate_memory(llm) -> None:
     data = _load()
     if consolidated_events:
         data["episodic"] = [
-            ep for ep in data["episodic"] if ep["event"] not in consolidated_events
+            ep for ep in data["episodic"]
+            if json.dumps(
+                [ep["event"], ep.get("timestamp"), ep.get("scope")], sort_keys=True
+            ) not in consolidated_events
         ]
     data["consolidation"] = {"count": 0, "last_run": datetime.now().isoformat()}
     _save(data, sections=("episodic", "consolidation"), write_legacy=False)

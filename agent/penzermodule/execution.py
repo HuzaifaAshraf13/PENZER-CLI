@@ -14,7 +14,7 @@ from tools.executor import (
     requires_privilege_escalation,
     SUDO_INTERACTIVE_TIMEOUT,
 )
-from session.memory import get_skill_metric, kv_store, kv_get, kv_list, kv_delete
+from session.memory import get_observation, kv_store, kv_get, kv_list, kv_delete
 from agent.activity_timeline import emit_activity_event, update_activity_event
 from tools.file_editor.tool import file_editor_direct
 from tools.terminal.tool import (
@@ -84,6 +84,10 @@ _NETWORK_FETCH = re.compile(
     re.IGNORECASE,
 )
 _HTTP_URL = re.compile(r"https?://[^\s\"'<>|)]+", re.IGNORECASE)
+
+
+def is_web_goal(goal: str) -> bool:
+    return bool(_WEB_GOAL.search(goal or ""))
 
 
 def route_web_requests_to_browser(goal: str, calls: list[dict]) -> list[dict]:
@@ -179,8 +183,6 @@ def tool_confidence(agent, tool_name: str, args: dict) -> float:
     key = f"{tool_name}:{json.dumps(args, sort_keys=True)}"
     if tool_name not in NON_IDEMPOTENT_TOOLS and key in agent._cache:
         score -= 0.3
-    for skill in agent._skills_for_tool(tool_name):
-        score += get_skill_metric(skill.name).get("success_rate", 0) * 0.1
     return round(min(1.0, max(0.0, score)), 6)
 
 
@@ -426,11 +428,34 @@ def run_memory_tool(agent, args: dict) -> str:
     action = args.get("action", "")
     key    = args.get("key", "")
     value  = args.get("value", "")
+    scope  = args.get("scope")
+    execution_id = str(args.get("execution_id", ""))
+    offset = max(0, int(args.get("offset", 0) or 0))
+    limit = max(1, min(16_000, int(args.get("limit", 8_000) or 8_000)))
+
+    def read_observation() -> str:
+        record = get_observation(execution_id)
+        if record is None:
+            return f"No persisted observation found for execution_id {execution_id!r}."
+        original = json.dumps(record.get("result"), ensure_ascii=False, default=str)
+        excerpt = original[offset:offset + limit]
+        end = min(len(original), offset + limit)
+        return json.dumps({
+            "execution_id": execution_id,
+            "tool_name": record.get("tool_name"),
+            "status": record.get("status"),
+            "total_chars": len(original),
+            "offset": offset,
+            "next_offset": end if end < len(original) else None,
+            "result_excerpt": excerpt,
+        }, ensure_ascii=False)
+
     handlers = {
         "get":    lambda: str(kv_get(key)),
-        "store":  lambda: kv_store(key, value),
+        "store":  lambda: kv_store(key, value, scope_level=scope),
         "list":   lambda: json.dumps(kv_list()),
-        "delete": lambda: kv_delete(key),
+        "delete": lambda: kv_delete(key, scope_level=scope),
+        "get_observation": read_observation,
     }
     handler = handlers.get(action)
     if handler:

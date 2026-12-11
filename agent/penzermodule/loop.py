@@ -11,12 +11,9 @@ from agent.config import (
     ITER_EXTENSION_SIZE,
     MAX_RUNTIME_SECONDS,
     MAX_TOKENS_PER_RUN,
-    STUCK_MIN,
-    TRIM_AT,
 )
-from agent.system_prompts import build_system_prompt
-from session.memory import get_relevant_memories, save_history
-from agent.penzermodule import execution
+from session.memory import save_history
+from agent.penzermodule import context, execution
 
 
 logger = logging.getLogger(__name__)
@@ -116,33 +113,17 @@ def check_stop_conditions(agent: Any, iteration: int) -> str | None:
 
 
 async def pre_iteration_tasks(agent: Any, iteration: int) -> None:
-    if len(agent.history) > TRIM_AT and not agent._trimming:
+    if context.should_compact_history(agent) and not agent._trimming:
         agent._spawn_background(agent._trim(), "trim")
     agent._safe_status("Planning next action…" if iteration == 0 else "Choosing next action…")
-    if (iteration + 1) % 5 == 0:
-        agent._system_prompt = build_system_prompt(
-            core_skills=agent._active_skills,
-            memory_context=get_relevant_memories(agent._goal, n=3, deep=agent._is_complex_task),
-            extra=agent._prompt_extra,
-            goal=agent._goal,
-            plugin_tools=agent.get_plugin_tool_descriptions(),
-        )
     if (iteration + 1) % CHECKPOINT_EVERY == 0:
         await agent._checkpoint(iteration)
-
-
-def apply_belief_updates(agent: Any, response: dict) -> None:
-    """Apply optional model belief fields; omitted fields remain unchanged."""
-    if response.get("assumptions"):
-        agent._belief["assumptions"] = [str(item)[:120] for item in response["assumptions"]][:5]
-    if response.get("unknowns"):
-        agent._belief["unknowns"] = [str(item)[:120] for item in response["unknowns"]][:5]
 
 
 async def run_loop(agent: Any) -> str:
     """Run model -> tool -> result iterations until a terminal outcome."""
     empty = 0
-    start_at = agent._iteration + 1 if agent._trace else 0
+    start_at = agent._iteration + 1 if agent._trace or agent._iteration > 0 else 0
     for iteration in itertools.count(start_at):
         agent._iteration = iteration
         stop = agent._check_stop_conditions(iteration)
@@ -160,8 +141,14 @@ async def run_loop(agent: Any) -> str:
         calls = response.get("tool_calls") or []
         text = response.get("content", "").strip()
         calls = execution.route_web_requests_to_browser(agent._goal, calls)
-        agent._apply_belief_updates(response)
-        agent._apply_skill_selection(response.get("skill_used"))
+        if (not calls and text and not getattr(agent, "_evidence_nudged", False)
+                and not agent._trace[agent._resume_boundary_trace_len:]
+                and execution.is_web_goal(agent._goal)):
+            agent._evidence_nudged = True
+            agent.history.append({"role": "user", "content": (
+                "You have no live knowledge. This needs current information: use the browser first, "
+                "then answer from what it returned.")})
+            continue
         if not calls:
             result, empty = agent._handle_empty_calls(text, empty)
             if result is not None:
@@ -170,17 +157,7 @@ async def run_loop(agent: Any) -> str:
 
         empty = 0
         agent._append_assistant_turn(text, calls)
-        if len(agent._trace) - agent._resume_boundary_trace_len >= STUCK_MIN and agent._stuck():
-            stuck_result = await agent._handle_stuck()
-            if stuck_result is not None:
-                return stuck_result
-            continue
-        agent._maybe_show_skill_gate()
-        filtered_calls = agent._filter_by_confidence(calls)
-        if not filtered_calls:
-            agent.history.append({"role": "user", "content": "All proposed tools had low confidence. Rethink approach."})
-            continue
-        direct_result = await agent._execute_tool_calls(filtered_calls, iteration)
+        direct_result = await agent._execute_tool_calls(calls, iteration)
         if direct_result is not None:
             return direct_result
     return "Stopped: internal error (loop exited without a result)"

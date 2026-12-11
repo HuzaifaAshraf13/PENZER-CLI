@@ -22,10 +22,3 @@ def consolidate_memory_if_needed() -> bool:
     """Run memory consolidation when the configured backend requests it."""
     from session.memory import should_consolidate
     return bool(should_consolidate())
-
-
-def reindex_skills() -> int:
-    """Load skills and return the number available to the runtime."""
-    from agent.skills import load_all_skills
-    data = load_all_skills()
-    return len(data.get("core", [])) + len(data.get("generated", []))

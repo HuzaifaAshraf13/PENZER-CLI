@@ -44,8 +44,7 @@ from agent.agent import PenzerAgent
 
 for _log in [
     "agent.agent", "agent.penzermodule",
-    "agent.skills.search", "agent.skills.loader",
-    "agent.skills.base", "session.memory", "httpx",
+    "session.memory", "httpx",
     "tools.executor", "tools.plugins",
 ]:
     logging.getLogger(_log).setLevel(logging.WARNING)
@@ -129,10 +128,6 @@ class LiveStatusView:
         if len(text) > 90:
             text = text[:87] + "..."
         return text
-
-    def update_skill(self, skill_name: str) -> None:
-        with self._lock:
-            self.current_skill = self._clean(skill_name)
 
     def update(self, message: str) -> None:
         if not message:
@@ -263,15 +258,13 @@ class LiveStatusView:
             return "Recalling memory…"
         if event_type == "plugin":
             return "Managing plugins…"
-        if event_type == "skill":
-            return "Matching skills…"
         if event_type == "thinking":
             return "Planning task…"
         if event_type == "tool":
             tool_name = details.get("tool") or event.get("title")
             if tool_name:
                 return f"Executing {self._short_label(tool_name, 40)}…"
-            return "Running skill…"
+            return "Running tool…"
         if event_type == "summary":
             return "Finalizing results…"
         return title
@@ -374,6 +367,7 @@ def build_help_text() -> str:
         "• [dark_red]plan[/dark_red]      Show the current execution plan",
         "• [dark_red]memory[/dark_red]    Show saved facts and memory state",
         "• [dark_red]checkpoints[/dark_red] Show saved checkpoints",
+        "• [dark_red]context[/dark_red]     Show context budget and retrieval diagnostics",
         "• [dark_red]activity[/dark_red]  Show the execution activity drawer",
         "• [dark_red]jobs[/dark_red]      List background jobs; optionally filter by status",
         "• [dark_red]resume[/dark_red]    Resume last interrupted task",
@@ -659,15 +653,6 @@ def run_doctor() -> dict:
         plugin_ok = False
         plugin_message = f"plugin discovery failed: {exc}"
 
-    skills_ok = True
-    skills_message = "skills parse cleanly"
-    try:
-        from agent.skills.loader import load_all_skills
-        load_all_skills()
-    except Exception as exc:
-        skills_ok = False
-        skills_message = f"skill loading failed: {exc}"
-
     tools_ok = True
     tools_message = "direct tool registry available"
     try:
@@ -686,7 +671,6 @@ def run_doctor() -> dict:
         },
         "memory": {"ok": memory_ok, "message": memory_message},
         "plugins": {"ok": plugin_ok, "message": plugin_message},
-        "skills": {"ok": skills_ok, "message": skills_message},
         "tools": {"ok": tools_ok, "message": tools_message},
     }
     ok = all(check["ok"] for check in checks.values())
@@ -1003,6 +987,18 @@ async def main(task: str | None = None, json_mode: bool = False):
                     for name, description in PROFILE_OPTIONS.items():
                         console.print(f"  - {name}: {description}")
                 continue
+            if user_input.lower() == "context":
+                metrics = agent.get_context_metrics()
+                context_text = "\n".join(
+                    f"{key}: {value}"
+                    for key, value in sorted(metrics.items())
+                )
+                console.print(Panel(
+                    context_text or "No context compilation metrics available.",
+                    title="Context Diagnostics",
+                    border_style="dark_red",
+                ))
+                continue
             if user_input.lower() == "dashboard":
                 from session.memory import load_history, load_checkpoints
                 from tools.plugins import list_plugin_metadata
@@ -1175,10 +1171,8 @@ async def main(task: str | None = None, json_mode: bool = False):
                     pass
                 console.print()
                 console.print(Markdown(response))
-            matched = getattr(agent, "_matched_skills", [])
             trace = getattr(agent, "_trace", [])
             summary_lines = compose_summary_lines(
-                matched=matched,
                 trace=trace,
                 calls_used=calls_used,
                 tokens_used=tokens_used,

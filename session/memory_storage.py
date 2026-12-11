@@ -1,7 +1,7 @@
 """
 session/memory_storage.py
-Low-level storage layer for the memory system: on-disk section files,
-process-local caching, and combined in-process + cross-process locking.
+Low-level JSON storage: project-local sections, shared global/user sections,
+process-local caching, and in-process + cross-process locking.
 
 Nothing in here knows about episodic/semantic/graph *semantics* — it
 only knows how to durably read and write a dict of named sections.
@@ -55,13 +55,21 @@ MEMORY_FILES = {
     "post_mortem":   MEMORY_DIR / "post_mortem.json",
     "kv":            MEMORY_DIR / "kv.json",
     "history":       MEMORY_DIR / "history.json",
-    "skill_metrics": MEMORY_DIR / "skill_metrics.json",
     "checkpoints":   MEMORY_DIR / "checkpoints.json",
     "consolidation": MEMORY_DIR / "consolidation.json",
     "graph_nodes":   MEMORY_DIR / "graph_nodes.json",
     "graph_edges":   MEMORY_DIR / "graph_edges.json",
     "steps":         MEMORY_DIR / "steps.json",
 }
+OBSERVATION_LOG_PATH = MEMORY_DIR / "observations.jsonl"
+
+SHARED_STORAGE_DIR = Path.home() / ".penzer"
+SHARED_MEMORY_DIR = SHARED_STORAGE_DIR / "memory"
+SHARED_MEMORY_FILES = {
+    key: path.name for key, path in MEMORY_FILES.items()
+    if key in {"episodic", "semantic", "insights", "post_mortem", "kv", "graph_nodes", "graph_edges"}
+}
+SHARED_LOCK_FILE_PATH = SHARED_STORAGE_DIR / ".shared-memory.lock"
 
 LAST_RUN_PATH = STORAGE_DIR / "last_run.json"
 
@@ -84,7 +92,6 @@ def _fresh() -> dict:
         "post_mortem":   [],
         "kv":            {},
         "history":       [],
-        "skill_metrics": {},
         "checkpoints":   [],
         "consolidation": {"count": 0, "last_run": ""},
         "graph_nodes":   {},   # node_id -> {name, type, attrs, created_at}
@@ -118,6 +125,53 @@ def _load_section(section: str) -> any:
         _quarantine_corrupt_file(path, section, e)
         logger.warning("Section load %s fell back to defaults after corruption recovery: %s", section, e)
     return None
+
+
+def _load_shared_section(section: str, filename: str) -> any:
+    path = SHARED_MEMORY_DIR / filename
+    try:
+        if path.exists():
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as e:
+        _quarantine_corrupt_file(path, f"shared {section}", e)
+        logger.warning("Shared section load %s recovered after corruption: %s", section, e)
+    return None
+
+
+def _is_shared_record(record: dict) -> bool:
+    return isinstance(record, dict) and (record.get("scope") or {}).get("level") in {
+        "global", "user"
+    }
+
+
+def _merge_shared_section(section: str, local: any, shared: any) -> any:
+    if section == "kv":
+        return {**local, **shared}
+    if section == "graph_nodes":
+        return {**local, **shared}
+    if isinstance(local, list) and isinstance(shared, list):
+        return local + shared
+    return local
+
+
+def _partition_section(
+    section: str, value: any, *, shared_node_ids: set[str]
+) -> tuple[any, any]:
+    empty = _fresh().get(section)
+    if section not in SHARED_MEMORY_FILES:
+        return value, empty
+    if section == "kv":
+        local = {key: item for key, item in value.items() if not _is_shared_record(item)}
+        shared = {key: item for key, item in value.items() if _is_shared_record(item)}
+        return local, shared
+    if section == "graph_nodes":
+        shared = {key: item for key, item in value.items() if key in shared_node_ids}
+        local = {key: item for key, item in value.items() if key not in shared_node_ids}
+        return local, shared
+    local = [item for item in value if not _is_shared_record(item)]
+    shared = [item for item in value if _is_shared_record(item)]
+    return local, shared
 
 
 def _atomic_write_json(path: Path, value: any, *, compact: bool = False) -> None:
@@ -160,12 +214,9 @@ _cache_state: dict = {"data": None, "mtime": None}
 # process (for example, background memory consolidation vs the CLI loop).
 _memory_lock = threading.RLock()
 
-# fcntl-based file lock adds cross-PROCESS protection on top — if a
-# second CLI instance runs as a separate OS
-# process against the same storage dir, the threading lock alone does
-# nothing for that, since each process has its own independent lock
-# object. stdlib only (no new dependency); POSIX-only, with a safe
-# no-op fallback elsewhere so this is never a hard requirement.
+# fcntl-based file locks protect project-local writes and serialize shared
+# global/user updates across project directories. stdlib only; POSIX-only,
+# with a safe no-op fallback elsewhere.
 try:
     import fcntl
     _HAS_FCNTL = True
@@ -175,14 +226,14 @@ except ImportError:
 _LOCK_FILE_PATH = STORAGE_DIR / ".memory.lock"
 _lock_depth = 0
 _lock_fh = None
+_shared_lock_fh = None
 
 
 @contextmanager
 def _lock():
     """
-    Combined in-process + cross-process lock. Every read/modify/write
-    cycle in the memory system goes through this, not a raw
-    threading.RLock directly.
+    Combined in-process, project-local, and shared-store lock. Every
+    read/modify/write cycle goes through this, not a raw RLock directly.
 
     Tracks nesting depth: only the OUTERMOST entry actually opens the
     lock file and takes the flock; nested entries just increment/
@@ -196,7 +247,7 @@ def _lock():
     holding the lock — a guaranteed self-deadlock on the very first
     write, not a rare race.
     """
-    global _lock_depth, _lock_fh
+    global _lock_depth, _lock_fh, _shared_lock_fh
     with _memory_lock:
         _lock_depth += 1
         try:
@@ -207,19 +258,24 @@ def _lock():
                 STORAGE_DIR.mkdir(exist_ok=True)
                 _lock_fh = open(_LOCK_FILE_PATH, "w")
                 fcntl.flock(_lock_fh, fcntl.LOCK_EX)
+                SHARED_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+                _shared_lock_fh = open(SHARED_LOCK_FILE_PATH, "w")
+                fcntl.flock(_shared_lock_fh, fcntl.LOCK_EX)
             yield
         finally:
             _lock_depth -= 1
             if _lock_depth == 0 and _lock_fh is not None:
+                if _shared_lock_fh is not None:
+                    fcntl.flock(_shared_lock_fh, fcntl.LOCK_UN)
+                    _shared_lock_fh.close()
+                    _shared_lock_fh = None
                 fcntl.flock(_lock_fh, fcntl.LOCK_UN)
                 _lock_fh.close()
                 _lock_fh = None
 
 
-def _newest_mtime() -> float | None:
-    """Latest mtime across every storage file. Used to detect whether
-    anything has changed on disk (from this process or another) since
-    the cache was last populated."""
+def _newest_mtime() -> tuple[float, float] | None:
+    """Track local and shared stores independently for cache invalidation."""
     try:
         latest = STORAGE_FILE.stat().st_mtime if STORAGE_FILE.exists() else 0.0
         for p in MEMORY_FILES.values():
@@ -227,19 +283,36 @@ def _newest_mtime() -> float | None:
                 m = p.stat().st_mtime
                 if m > latest:
                     latest = m
-        return latest
+        shared_latest = 0.0
+        for filename in SHARED_MEMORY_FILES.values():
+            path = SHARED_MEMORY_DIR / filename
+            if path.exists():
+                shared_latest = max(shared_latest, path.stat().st_mtime)
+        return latest, shared_latest
     except Exception:
         return None  # any stat failure -> treat as "can't trust the cache"
+
+
+def _cache_fingerprint(mtime: tuple[float, float] | None) -> tuple | None:
+    if mtime is None:
+        return None
+    return (
+        str(STORAGE_DIR.resolve()),
+        str(MEMORY_DIR.resolve()),
+        str(SHARED_MEMORY_DIR.resolve()),
+        mtime,
+    )
 
 
 def _load() -> dict:
     global _cache_state
     with _lock():
         mtime = _newest_mtime()
+        fingerprint = _cache_fingerprint(mtime)
         if (
             _cache_state["data"] is not None
-            and mtime is not None
-            and _cache_state["mtime"] == mtime
+            and fingerprint is not None
+            and _cache_state["mtime"] == fingerprint
         ):
             return copy.deepcopy(_cache_state["data"])
         data = _fresh()
@@ -248,6 +321,10 @@ def _load() -> dict:
                 loaded = _load_section(key)
                 if loaded is not None:
                     data[key] = loaded
+            for key, filename in SHARED_MEMORY_FILES.items():
+                shared = _load_shared_section(key, filename)
+                if shared is not None:
+                    data[key] = _merge_shared_section(key, data[key], shared)
             if STORAGE_FILE.exists():
                 with open(STORAGE_FILE) as f:
                     legacy = json.load(f)
@@ -256,7 +333,7 @@ def _load() -> dict:
                         data.setdefault(k, v)
         except Exception as e:
             logger.debug("Storage load: %s", e)
-        _cache_state = {"data": data, "mtime": mtime}
+        _cache_state = {"data": data, "mtime": fingerprint}
         return copy.deepcopy(data)
 
 
@@ -269,16 +346,41 @@ def _save(
     global _cache_state
     with _lock():
         try:
+            local_snapshot = copy.deepcopy(data)
             section_names = sections or (
                 "episodic", "semantic", "insights", "post_mortem", "kv",
-                "history", "skill_metrics", "checkpoints", "consolidation",
+                "history", "checkpoints", "consolidation",
                 "graph_nodes", "graph_edges", "steps",
             )
+            shared_node_ids = {
+                node_id
+                for edge in data.get("graph_edges", [])
+                if _is_shared_record(edge)
+                for node_id in (edge.get("subject_id"), edge.get("object_id"))
+                if node_id
+            }
             for key in section_names:
-                _save_section(key, data.get(key, _fresh().get(key)))
+                value = data.get(key, _fresh().get(key))
+                local_value, shared_value = _partition_section(
+                    key, value, shared_node_ids=shared_node_ids
+                )
+                local_snapshot[key] = local_value
+                _save_section(key, local_value)
+                if key in SHARED_MEMORY_FILES:
+                    _atomic_write_json(
+                        SHARED_MEMORY_DIR / SHARED_MEMORY_FILES[key], shared_value
+                    )
             if write_legacy:
-                _atomic_write_json(STORAGE_FILE, data)
-            _cache_state = {"data": copy.deepcopy(data), "mtime": _newest_mtime()}
+                for key in local_snapshot:
+                    local_snapshot[key] = _partition_section(
+                        key, data.get(key, _fresh().get(key)),
+                        shared_node_ids=shared_node_ids,
+                    )[0]
+                _atomic_write_json(STORAGE_FILE, local_snapshot)
+            _cache_state = {
+                "data": copy.deepcopy(data),
+                "mtime": _cache_fingerprint(_newest_mtime()),
+            }
         except Exception as e:
             logger.error("Storage save: %s", e)
             # A failed save may have left disk and cache disagreeing about
@@ -340,7 +442,6 @@ def get_storage_summary() -> dict:
         "insights":      len(data["insights"]),
         "post_mortem":   len(data["post_mortem"]),
         "kv":            len(data["kv"]),
-        "skill_metrics": len(data["skill_metrics"]),
         "checkpoints":   len(data["checkpoints"]),
         "pending_consolidation": data["consolidation"].get("count", 0),
     }

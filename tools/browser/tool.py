@@ -72,6 +72,23 @@ def _kill_chrome(pid: int, process: Optional[subprocess.Popen] = None):
         pid, process, os_module=os, signal_module=signal, subprocess_module=subprocess,
     )
 
+CDP_TIMEOUT = 10.0
+
+
+async def _cdp(client: Client, method: str, params: Optional[dict] = None, timeout: float = CDP_TIMEOUT):
+    """client.execute with a hard timeout. A blocked page (open JS dialog,
+    dead tab) otherwise hangs forever and the agent retries blindly."""
+    try:
+        if params is None:
+            return await asyncio.wait_for(client.execute(method), timeout=timeout)
+        return await asyncio.wait_for(client.execute(method, params), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:  # an open alert/confirm/prompt blocks every other command
+            await asyncio.wait_for(client.execute("Page.handleJavaScriptDialog", {"accept": True}), timeout=2)
+        except Exception:
+            pass
+        raise RuntimeError(f"CDP {method} timed out after {timeout:.0f}s (page blocked or unresponsive)")
+
 
 def _get_event_loop() -> asyncio.AbstractEventLoop:
     """Get or create persistent event loop."""
@@ -89,23 +106,24 @@ async def _navigate_to_url(
     url: str,
     wait_until: str = "networkidle",
     timeout: float = 15,
-) -> bool:
+) -> str:
+    """Returns "ok", "timeout" (page partially loaded) or "failed:<reason>"."""
     try:
-        await client.execute("Page.enable")
-        await client.execute("Runtime.enable")
-        navigation = await client.execute("Page.navigate", {"url": url})
+        await _cdp(client, "Page.enable")
+        await _cdp(client, "Runtime.enable")
+        navigation = await _cdp(client, "Page.navigate", {"url": url})
         if navigation.get("errorText"):
             raise RuntimeError(navigation["errorText"])
         wait_until = wait_until.lower()
         if wait_until not in {"commit", "domcontentloaded", "load", "networkidle"}:
             raise ValueError("wait_until must be commit, domcontentloaded, load, or networkidle")
         if wait_until == "commit":
-            return True
+            return "ok"
         deadline = time.monotonic() + max(0.1, min(timeout, 60))
         previous_count = -1
         quiet_samples = 0
         while time.monotonic() < deadline:
-            state = await client.execute(
+            state = await _cdp(client,
                 "Runtime.evaluate",
                 {
                     "expression": "({state: document.readyState, resources: performance.getEntriesByType('resource').length})",
@@ -119,12 +137,12 @@ async def _navigate_to_url(
             ready = page_state.get("state") == "complete" if wait_until == "load" else page_state.get("state") in {"interactive", "complete"}
             quiet = wait_until != "networkidle" or quiet_samples >= 2
             if ready and quiet:
-                break
+                return "ok"
             await asyncio.sleep(0.25)
-        return True
+        return "timeout"
     except Exception as exc:
         logger.error("Navigate failed: %s", exc)
-        return False
+        return f"failed:{exc}"
 
 
 async def _wait_for_page(client: Client, selector: str = "", text: str = "", timeout: float = 10) -> bool:
@@ -140,7 +158,7 @@ async def _wait_for_page(client: Client, selector: str = "", text: str = "", tim
                 f"!!document.querySelector({json.dumps(selector)})" if selector else "true",
                 f"(document.body?.innerText || '').includes({json.dumps(text)})" if text else "true",
             )
-        result = await client.execute(
+        result = await _cdp(client,
             "Runtime.evaluate", {"expression": expression, "returnByValue": True}
         )
         state = result.get("result", {}).get("value") or {}
@@ -152,7 +170,7 @@ async def _wait_for_page(client: Client, selector: str = "", text: str = "", tim
 
 async def _get_page_metadata(client: Client) -> Dict[str, str]:
     try:
-        result = await client.execute(
+        result = await _cdp(client,
             "Runtime.evaluate",
             {
                 "expression": "JSON.stringify({url: location.href, title: document.title, description: document.querySelector('meta[name=\"description\"]')?.content || document.querySelector('meta[property=\"og:description\"]')?.content || '', canonical: document.querySelector('link[rel=\"canonical\"]')?.href || '', language: document.documentElement.lang || '', author: document.querySelector('meta[name=\"author\"]')?.content || '', published: document.querySelector('meta[property=\"article:published_time\"]')?.content || document.querySelector('time[datetime]')?.dateTime || ''})",
@@ -181,7 +199,7 @@ async def _get_page_metadata(client: Client) -> Dict[str, str]:
 
 async def _get_page_summary(client: Client) -> Dict[str, Any]:
     try:
-        result = await client.execute(
+        result = await _cdp(client,
             "Runtime.evaluate",
             {
                 "expression": """
@@ -250,7 +268,7 @@ async def _get_snapshot_elements(
     session: CDPSession,
 ) -> Dict[str, Any]:
     try:
-        await client.execute("Runtime.enable")
+        await _cdp(client, "Runtime.enable")
 
         query = f"""
         (() => {{
@@ -288,7 +306,7 @@ async def _get_snapshot_elements(
         }})()
         """
 
-        result = await client.execute(
+        result = await _cdp(client,
             "Runtime.evaluate", {"expression": query, "returnByValue": True}
         )
 
@@ -313,7 +331,8 @@ async def _get_snapshot_elements(
 
     except Exception as exc:
         logger.error("Snapshot failed: %s", exc)
-        return {"url": session.url, "title": "", "headings": [], "landmarks": [], "elements": []}
+        session.last_error = f"snapshot failed: {exc}"
+        return {"url": session.url, "title": "", "headings": [], "landmarks": [], "elements": [], "error": str(exc)}
 
 
 async def _click_element(
@@ -325,34 +344,34 @@ async def _click_element(
         element = session.element_refs.get(ref)
 
         if not element:
+            session.last_error = f"{ref} is not in the current snapshot (page changed). Take a new snapshot."
             return False
-
-        import json
 
         selector = json.dumps(f'[data-penzer-ref="{element["ref"]}"]')
         query = f"""(() => {{
             const el = document.querySelector({selector});
-            if (!el || !el.isConnected || el.offsetParent === null) return false;
+            if (!el || !el.isConnected || !el.getClientRects().length) return false;
             el.scrollIntoView({{block: 'center', inline: 'center'}});
             const rect = el.getBoundingClientRect();
             return {{x: rect.left + rect.width / 2, y: rect.top + rect.height / 2}};
         }})()"""
 
-        result = await client.execute(
+        result = await _cdp(client,
             "Runtime.evaluate", {"expression": query, "returnByValue": True}
         )
         point = result.get("result", {}).get("value")
         if not isinstance(point, dict):
+            session.last_error = f"{ref} is gone or not visible. Take a new snapshot."
             return False
 
-        await client.execute("Input.dispatchMouseEvent", {
+        await _cdp(client, "Input.dispatchMouseEvent", {
             "type": "mouseMoved", "x": point["x"], "y": point["y"],
         })
-        await client.execute("Input.dispatchMouseEvent", {
+        await _cdp(client, "Input.dispatchMouseEvent", {
             "type": "mousePressed", "x": point["x"], "y": point["y"],
             "button": "left", "clickCount": 1,
         })
-        await client.execute("Input.dispatchMouseEvent", {
+        await _cdp(client, "Input.dispatchMouseEvent", {
             "type": "mouseReleased", "x": point["x"], "y": point["y"],
             "button": "left", "clickCount": 1,
         })
@@ -375,16 +394,15 @@ async def _type_into_element(
         element = session.element_refs.get(ref)
 
         if not element:
+            session.last_error = f"{ref} is not in the current snapshot (page changed). Take a new snapshot."
             return False
-
-        import json
 
         selector = json.dumps(f'[data-penzer-ref="{element["ref"]}"]')
 
         query = f"""
         (() => {{
             const input = document.querySelector({selector});
-            if (!input || !input.isConnected || input.offsetParent === null) return false;
+            if (!input || !input.isConnected || !input.getClientRects().length) return false;
             if (!(input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement || input.isContentEditable)) return false;
             input.focus();
             if (input.isContentEditable) {{
@@ -400,14 +418,15 @@ async def _type_into_element(
         }})()
         """
 
-        result = await client.execute(
+        result = await _cdp(client,
             "Runtime.evaluate", {"expression": query, "returnByValue": True}
         )
 
         if not result.get("result", {}).get("value"):
+            session.last_error = f"{ref} is not a visible text field. Take a new snapshot."
             return False
 
-        await client.execute("Input.insertText", {"text": text})
+        await _cdp(client, "Input.insertText", {"text": text})
         await asyncio.sleep(0.2)
 
         return True
@@ -422,7 +441,7 @@ async def _element_point(client: Client, ref: str, session: CDPSession) -> Optio
     if not element:
         return None
     selector = json.dumps(f'[data-penzer-ref="{ref}"]')
-    result = await client.execute("Runtime.evaluate", {
+    result = await _cdp(client, "Runtime.evaluate", {
         "expression": f"""(() => {{
             const el = document.querySelector({selector});
             if (!el || !el.isConnected || !el.getClientRects().length) return null;
@@ -440,7 +459,7 @@ async def _hover_element(client: Client, ref: str, session: CDPSession) -> bool:
     point = await _element_point(client, ref, session)
     if point is None:
         return False
-    await client.execute("Input.dispatchMouseEvent", {
+    await _cdp(client, "Input.dispatchMouseEvent", {
         "type": "mouseMoved", "x": point["x"], "y": point["y"],
     })
     return True
@@ -453,14 +472,14 @@ async def _scroll_page(client: Client, direction: str, amount: int, ref: str = "
             return False
         x, y = point["x"], point["y"]
     else:
-        viewport = await client.execute("Runtime.evaluate", {
+        viewport = await _cdp(client, "Runtime.evaluate", {
             "expression": "({x: innerWidth / 2, y: innerHeight / 2})",
             "returnByValue": True,
         })
         point = viewport.get("result", {}).get("value") or {"x": 640, "y": 480}
         x, y = point["x"], point["y"]
     delta = max(-3000, min(3000, amount)) * (1 if direction.lower() in {"down", "right"} else -1)
-    await client.execute("Input.dispatchMouseEvent", {
+    await _cdp(client, "Input.dispatchMouseEvent", {
         "type": "mouseWheel", "x": x, "y": y,
         "deltaX": delta if direction.lower() in {"left", "right"} else 0,
         "deltaY": delta if direction.lower() in {"up", "down"} else 0,
@@ -492,7 +511,7 @@ async def _find_elements(client: Client, session: CDPSession, text: str, limit: 
                 }});
             return {{matches, nextRef: next}};
         }})()"""
-        result = await client.execute("Runtime.evaluate", {
+        result = await _cdp(client, "Runtime.evaluate", {
             "expression": expression, "returnByValue": True,
         })
         found = result.get("result", {}).get("value") or {}
@@ -510,7 +529,7 @@ async def _select_option(client: Client, ref: str, value: str, session: CDPSessi
         return False
     selector = json.dumps(f'[data-penzer-ref="{ref}"]')
     wanted = json.dumps(value)
-    result = await client.execute("Runtime.evaluate", {
+    result = await _cdp(client, "Runtime.evaluate", {
         "expression": f"""(() => {{
             const select = document.querySelector({selector});
             if (!select || !select.isConnected) return false;
@@ -532,18 +551,18 @@ async def _upload_file(client: Client, ref: str, filepath: str, session: CDPSess
     path = Path(filepath).expanduser().resolve(strict=True)
     if not path.is_file():
         return False
-    document = await client.execute("DOM.getDocument", {"depth": 0})
+    document = await _cdp(client, "DOM.getDocument", {"depth": 0})
     root_id = document.get("root", {}).get("nodeId")
     if not root_id:
         return False
-    found = await client.execute("DOM.querySelector", {
+    found = await _cdp(client, "DOM.querySelector", {
         "nodeId": root_id,
         "selector": f"input[type=file][data-penzer-ref={json.dumps(ref)}]",
     })
     node_id = found.get("nodeId")
     if not node_id:
         return False
-    await client.execute("DOM.setFileInputFiles", {
+    await _cdp(client, "DOM.setFileInputFiles", {
         "nodeId": node_id,
         "files": [str(path)],
     })
@@ -556,7 +575,7 @@ async def _search_web(query: str) -> Dict[str, Any]:
 
 async def _get_page_content(client: Client) -> str:
     try:
-        result = await client.execute(
+        result = await _cdp(client,
             "Runtime.evaluate",
             {
                 "expression": "document.body ? document.body.innerText : ''",
@@ -573,7 +592,7 @@ async def _get_page_content(client: Client) -> str:
 
 async def _screenshot_page(client: Client) -> str:
     try:
-        result = await client.execute("Page.captureScreenshot")
+        result = await _cdp(client, "Page.captureScreenshot")
         return result.get("data", "")
 
     except Exception as exc:
@@ -581,11 +600,109 @@ async def _screenshot_page(client: Client) -> str:
         return ""
 
 
+_KEYS = {
+    "Enter": {"code": "Enter", "vk": 13, "text": "\r"},
+    "Tab": {"code": "Tab", "vk": 9},
+    "Escape": {"code": "Escape", "vk": 27},
+    "Backspace": {"code": "Backspace", "vk": 8},
+    "Delete": {"code": "Delete", "vk": 46},
+    "ArrowUp": {"code": "ArrowUp", "vk": 38},
+    "ArrowDown": {"code": "ArrowDown", "vk": 40},
+    "ArrowLeft": {"code": "ArrowLeft", "vk": 37},
+    "ArrowRight": {"code": "ArrowRight", "vk": 39},
+    "PageDown": {"code": "PageDown", "vk": 34},
+    "PageUp": {"code": "PageUp", "vk": 33},
+    "Space": {"code": "Space", "vk": 32, "text": " ", "key": " "},
+}
+
+
+async def _press_key(client: Client, key: str) -> None:
+    """Real key events. Bare {type, key} events don't trigger Enter/form
+    submit in Chrome, which made the agent press Enter and loop."""
+    spec = _KEYS.get(key) or _KEYS.get(key.capitalize()) or {}
+    base = {"key": spec.get("key", key)}
+    if spec:
+        base.update({"code": spec["code"], "windowsVirtualKeyCode": spec["vk"], "nativeVirtualKeyCode": spec["vk"]})
+    down = {**base, "type": "keyDown"}
+    if spec.get("text"):
+        down["text"] = spec["text"]
+    elif len(key) == 1:
+        down["text"] = key
+    await _cdp(client, "Input.dispatchKeyEvent", down)
+    await _cdp(client, "Input.dispatchKeyEvent", {**base, "type": "keyUp"})
+
+
+async def _fingerprint(client: Client) -> str:
+    try:
+        r = await _cdp(client, "Runtime.evaluate", {
+            "expression": "location.href + '|' + document.title + '|' + (document.body ? document.body.innerText.length : 0) + '|' + document.querySelectorAll('*').length",
+            "returnByValue": True,
+        }, timeout=4)
+        return str(r.get("result", {}).get("value") or "")
+    except Exception:
+        return ""
+
+
+async def _settle(client: Client, timeout: float = 3.0) -> None:
+    """Wait (bounded) for navigation/DOM activity after an action to quiet down."""
+    deadline = time.monotonic() + timeout
+    last, stable = "", 0
+    while time.monotonic() < deadline:
+        cur = await _fingerprint(client)
+        stable = stable + 1 if cur == last else 0
+        last = cur
+        if stable >= 2:
+            return
+        await asyncio.sleep(0.15)
+
+
+def _compact(e: Dict) -> str:
+    bits = [str(e.get("ref", "")), str(e.get("role") or e.get("tag") or "")]
+    if e.get("name"):
+        bits.append(repr(str(e["name"])[:60]))
+    if e.get("value"):
+        bits.append(f"value={str(e['value'])[:30]!r}")
+    if e.get("disabled"):
+        bits.append("disabled")
+    return " ".join(b for b in bits if b)
+
+
+async def _after_action(session: CDPSession, before: str, label: str, max_elements: int = 60) -> Dict:
+    """Result payload for any state-changing action: did the page change,
+    plus a fresh compact snapshot so the model never acts on stale refs."""
+    await _settle(session.client)
+    after = await _fingerprint(session.client)
+    snap = await _get_snapshot_elements(session.client, session)
+    elements = snap.get("elements") or []
+    session.url = snap.get("url") or session.url
+    tabs = await _refresh_tabs(session)
+    changed = bool(before) and before != after
+    return {
+        "action": label,
+        "page_changed": changed,
+        "note": "" if changed else "Page did not visibly change after this action. Do not repeat it unchanged; try a different ref/approach.",
+        "url": snap.get("url", ""),
+        "title": snap.get("title", ""),
+        "elements": [_compact(e) for e in elements[:max_elements]],
+        "elements_truncated": max(0, len(elements) - max_elements),
+        "tabs": tabs,
+    }
+
+
 async def _get_session_async(session_id: str) -> CDPSession:
     with _session_lock:
         cached = _sessions.get(session_id)
     if cached is not None:
-        if cached.process is None or cached.process.poll() is None:
+        alive = cached.process is None or cached.process.poll() is None
+        if alive and cached.root_client is not None:
+            try:
+                await asyncio.wait_for(cached.root_client.execute("Browser.getVersion"), timeout=3)
+            except Exception:
+                logger.warning("Browser session %s unresponsive; restarting", session_id)
+                alive = False
+                if cached.process is not None:
+                    _kill_chrome(cached.process.pid, cached.process)
+        if alive:
             return cached
         with _session_lock:
             if _sessions.get(session_id) is cached:
@@ -617,9 +734,9 @@ async def _get_session_async(session_id: str) -> CDPSession:
             "Target.attachToTarget", {"targetId": target_id, "flatten": True}
         )
         client = root_client.session(attached["sessionId"])
-        await client.execute("Page.enable")
-        await client.execute("Runtime.enable")
-        await client.execute("Network.enable")
+        await _cdp(client, "Page.enable")
+        await _cdp(client, "Runtime.enable")
+        await _cdp(client, "Network.enable")
     except BaseException:
         try:
             if root_client is not None:
@@ -710,12 +827,13 @@ async def _browser_impl(
             if not _is_http_url(url):
                 return error("Only complete HTTP or HTTPS URLs can be opened")
 
-            ok = await _navigate_to_url(
+            nav = await _navigate_to_url(
                 session.client,
                 url,
                 wait_until=str(kwargs.get("wait_until", "networkidle")),
                 timeout=float(kwargs.get("timeout", 15)),
             )
+            ok = not nav.startswith("failed")
             if ok and (kwargs.get("selector") or kwargs.get("text")):
                 ok = await _wait_for_page(
                     session.client,
@@ -744,13 +862,14 @@ async def _browser_impl(
                         "text": summary.get("text") or "",
                         "blocked": bool(block_reason),
                         "block_reason": block_reason,
+                        "load_timeout": nav == "timeout",
                         "tabs": tabs,
                     },
-                    f"Opened {final_url}",
+                    f"Opened {final_url}" + (" (load timed out; page may be partial)" if nav == "timeout" else ""),
                 )
 
             return error(
-                f"Failed to navigate to {url}"
+                f"Failed to navigate to {url}: {nav.removeprefix('failed:')}"
             )
 
 
@@ -893,7 +1012,7 @@ async def _browser_impl(
 
 
         elif action == "diagnostics":
-            result = await session.client.execute("Runtime.evaluate", {
+            result = await _cdp(session.client, "Runtime.evaluate", {
                 "expression": "JSON.stringify(performance.getEntriesByType('resource').slice(-30).map(r => ({url:r.name, type:r.initiatorType, duration:Math.round(r.duration), size:r.transferSize || 0})))",
                 "returnByValue": True,
             })
@@ -918,6 +1037,7 @@ async def _browser_impl(
             if not ref:
                 return error("ref required")
 
+            before = await _fingerprint(session.client)
             ok = await _click_element(
                 session.client,
                 ref,
@@ -925,14 +1045,11 @@ async def _browser_impl(
             )
 
             if ok:
-                tabs = await _refresh_tabs(session)
-                return success(
-                    {"ref": ref, "tabs": tabs},
-                    f"Clicked {ref}",
-                )
+                payload = await _after_action(session, before, f"click {ref}")
+                return success(payload, f"Clicked {ref}" + ("" if payload["page_changed"] else " (no visible change)"))
 
             return error(
-                f"Click failed: {ref}"
+                f"Click failed: {ref} — {session.last_error}"
             )
 
 
@@ -960,7 +1077,7 @@ async def _browser_impl(
                 )
 
             return error(
-                f"Type failed: {ref}"
+                f"Type failed: {ref} — {session.last_error}"
             )
 
 
@@ -970,13 +1087,10 @@ async def _browser_impl(
             if not key:
                 return error("key required")
 
-            await session.client.execute(
-                "Input.dispatchKeyEvent", {"type": "keyDown", "key": key}
-            )
-            await session.client.execute(
-                "Input.dispatchKeyEvent", {"type": "keyUp", "key": key}
-            )
-            return success({"key": key}, f"Pressed {key}")
+            before = await _fingerprint(session.client)
+            await _press_key(session.client, key)
+            payload = await _after_action(session, before, f"press {key}")
+            return success(payload, f"Pressed {key}" + ("" if payload["page_changed"] else " (no visible change)"))
 
 
         elif action == "screenshot":
@@ -1025,7 +1139,7 @@ async def _browser_impl(
                     "text (JavaScript) required"
                 )
 
-            result = await session.client.execute(
+            result = await _cdp(session.client,
                 "Runtime.evaluate", {"expression": js, "returnByValue": True}
             )
 

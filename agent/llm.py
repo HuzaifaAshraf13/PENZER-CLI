@@ -4,14 +4,18 @@ Handles JSON and XML tool calls, retries, multiple providers, and robust error h
 """
 import os
 import json
+import math
 import re
 import asyncio
 import logging
 import httpx
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
 import env_config
+from agent.penzermodule.context import estimate_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +24,24 @@ RETRY_DELAYS = [0, 2, 4, 8, 16]
 # HTTP status codes that we retry with backoff (rate limiting + transient server errors)
 # 401/403 are NOT retried – they indicate authentication issues.
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(delay):
+        return None
+    return min(60.0, max(0.0, delay))
 
 
 def _detect_provider(url: str) -> str:
@@ -70,7 +92,7 @@ class LLMModel:
             await self._client.aclose()
 
     async def create_chat_completion(
-        self, messages: List[Dict[str, str]], max_tokens: int = 2048, temperature: float = 0.7
+        self, messages: List[Dict[str, str]], max_tokens: Optional[int] = None, temperature: float = 0.7
     ) -> str:
         self.last_usage = None
         if self.provider == "gemini":
@@ -82,7 +104,7 @@ class LLMModel:
             return await self._call_openai_compatible(messages, max_tokens, temperature)
 
     async def _call_openai_compatible(
-        self, messages: List[Dict[str, str]], max_tokens: int, temperature: float
+        self, messages: List[Dict[str, str]], max_tokens: Optional[int], temperature: float
     ) -> str:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -92,9 +114,10 @@ class LLMModel:
         payload = {
             "model": self.model_name,
             "messages": messages,
-            "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
         provider_preferences = _provider_preferences(self.provider)
         if provider_preferences:
             payload["provider"] = provider_preferences
@@ -107,23 +130,27 @@ class LLMModel:
         r.raise_for_status()
         payload = r.json()
         self.last_usage = payload.get("usage")
-        return payload["choices"][0]["message"]["content"]
+        choice = payload["choices"][0]
+        content = (choice.get("message") or {}).get("content")
+        if not content:
+            logger.warning("Provider returned empty content (finish_reason=%s)", choice.get("finish_reason"))
+        return content or ""
 
     async def _call_gemini(
-        self, messages: List[Dict[str, str]], max_tokens: int, temperature: float
+        self, messages: List[Dict[str, str]], max_tokens: Optional[int], temperature: float
     ) -> str:
         # Gemini uses a different structure; we flatten all messages into a single text prompt
         # with role labels. This is not perfect but works for instruction-tuned models.
         prompt = "\n".join([f"{m['role'].upper()}: {m['content']}" for m in messages])
         url = self.url if "?" in self.url else f"{self.url}?key={self.api_key}"
+        generation_config = {"temperature": temperature}
+        if max_tokens is not None:
+            generation_config["maxOutputTokens"] = max_tokens
         r = await self.client.post(
             url,
             json={
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "maxOutputTokens": max_tokens,
-                    "temperature": temperature,
-                },
+                "generationConfig": generation_config,
             },
         )
         r.raise_for_status()
@@ -137,11 +164,19 @@ class LLMModel:
         return payload["candidates"][0]["content"]["parts"][0]["text"]
 
     async def _call_anthropic(
-        self, messages: List[Dict[str, str]], max_tokens: int, temperature: float
+        self, messages: List[Dict[str, str]], max_tokens: Optional[int], temperature: float
     ) -> str:
         # Anthropic separates system prompt from conversation
         system = next((m["content"] for m in messages if m["role"] == "system"), "")
         msgs = [m for m in messages if m["role"] != "system"]
+        payload = {
+            "model": self.model_name,
+            "system": system,
+            "messages": msgs,
+            "temperature": temperature,
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
         r = await self.client.post(
             f"{self.url}/v1/messages",
             headers={
@@ -149,13 +184,7 @@ class LLMModel:
                 "anthropic-version": "2023-06-01",
                 "Content-Type": "application/json",
             },
-            json={
-                "model": self.model_name,
-                "max_tokens": max_tokens,
-                "system": system,
-                "messages": msgs,
-                "temperature": temperature,
-            },
+            json=payload,
         )
         r.raise_for_status()
         payload = r.json()
@@ -196,6 +225,8 @@ class LLM:
     # ---------- JSON extraction ----------
     def _extract_json(self, text: str) -> Optional[Dict[str, Any]]:
         """Extract the first JSON object from text (supports markdown fences)."""
+        if not isinstance(text, str) or not text.strip():
+            return None
         # Remove markdown code fences
         for fence in ("```json", "```"):
             if fence in text:
@@ -225,8 +256,9 @@ class LLM:
     # ---------- XML tool‑call extraction ----------
     def _parse_xml_tool_calls(self, text: str) -> tuple[List[Dict[str, Any]], str]:
         """
-        Extract tool calls from XML‑style tags:
-          <tool_call> <function=NAME> <parameter=KEY> VALUE </tool_call>
+        Extract tool calls from either supported XML-style dialect:
+          <tool_call><function=NAME><parameter=KEY>VALUE</tool_call>
+          <tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value></tool_call>
         Returns (tool_calls_list, cleaned_text_without_blocks)
         """
         tool_calls = []
@@ -240,9 +272,15 @@ class LLM:
             inner = match.group(1).strip()
             # Extract function name: <function=NAME> or <function>NAME</function>
             func_match = re.search(r'<function[=>]\s*(\w+)', inner)
-            if not func_match:
-                continue
-            func_name = func_match.group(1)
+            if func_match:
+                func_name = func_match.group(1)
+            else:
+                # Some local models emit the name as plain text directly
+                # inside <tool_call>, followed by paired arg_key/arg_value tags.
+                plain_name = re.match(r'\s*(\w+)\s*(?=<arg_key>|<arg_value>)', inner)
+                if not plain_name:
+                    continue
+                func_name = plain_name.group(1)
             # Extract parameters: <parameter=KEY> VALUE
             args = {}
             param_matches = re.finditer(
@@ -252,8 +290,19 @@ class LLM:
                 key = pm.group(1)
                 value = pm.group(2).strip()
                 args[key] = value
-            # If no parameter tags, use the inner text after the function tag as "command"
             if not args:
+                arg_matches = re.finditer(
+                    r'<arg_key>\s*([^<]*?)\s*</arg_key>\s*'
+                    r'<arg_value>(.*?)</arg_value>',
+                    inner,
+                    re.DOTALL,
+                )
+                for arg_match in arg_matches:
+                    key = arg_match.group(1).strip()
+                    if key:
+                        args[key] = arg_match.group(2).strip()
+            # If no parameter tags, use the inner text after the function tag as "command"
+            if not args and func_match:
                 inner_without_func = re.sub(r'<function[=>]\s*\w+\s*>', '', inner).strip()
                 if inner_without_func:
                     args = {"command": inner_without_func}
@@ -266,20 +315,33 @@ class LLM:
         return tool_calls, cleaned
 
     # ---------- Retry logic ----------
-    async def _call_with_backoff(self, messages: List[Dict[str, str]], max_tokens: int = 2048) -> str:
+    async def _call_with_backoff(self, messages: List[Dict[str, str]], max_tokens: Optional[int] = None) -> str:
         last_error = None
-        for attempt, wait in enumerate(RETRY_DELAYS):
+        attempt = 0
+        rate_limit_retries = 0
+        rate_limit_wait = None
+        while attempt < len(RETRY_DELAYS):
+            wait = rate_limit_wait if rate_limit_wait is not None else RETRY_DELAYS[attempt]
+            rate_limit_wait = None
             if wait:
                 await asyncio.sleep(wait)
             try:
                 return await self.model.create_chat_completion(messages, max_tokens=max_tokens)
             except httpx.HTTPStatusError as e:
-                # Rate limits are actionable immediately; waiting through the
-                # full retry schedule only makes the CLI look hung.
                 if e.response.status_code == 429:
-                    raise
+                    if rate_limit_retries >= 4:
+                        raise
+                    wait = _retry_after_seconds(e.response.headers.get("Retry-After"))
+                    if wait is None:
+                        wait = min(5 * (2 ** rate_limit_retries), 60)
+                    logger.warning("Rate limited, retrying in %gs", wait)
+                    rate_limit_wait = wait
+                    rate_limit_retries += 1
+                    last_error = e
+                    continue
                 if e.response.status_code in RETRYABLE_STATUS and attempt < len(RETRY_DELAYS) - 1:
                     last_error = e
+                    attempt += 1
                     continue
                 raise
             except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError):
@@ -290,10 +352,11 @@ class LLM:
                 last_error = e
                 if attempt == len(RETRY_DELAYS) - 1:
                     raise
+                attempt += 1
         raise RuntimeError(f"LLM failed after retries: {last_error}")
 
     # ---------- Main chat entry point ----------
-    async def chat(self, system: str, messages: List[Dict[str, str]], max_tokens: int = 2048) -> Dict[str, Any]:
+    async def chat(self, system: str, messages: List[Dict[str, str]], max_tokens: Optional[int] = None) -> Dict[str, Any]:
         """
         Send a chat request and return a dict with:
           - content (str): the answer text
@@ -308,12 +371,30 @@ class LLM:
 
         try:
             raw = await self._call_with_backoff(prompt, max_tokens=max_tokens)
+            if not (raw or "").strip():
+                raw = await self._call_with_backoff(prompt, max_tokens=max_tokens)
+            raw = raw or ""
             self.call_count += 1
             usage = getattr(self.model, "last_usage", None) or {}
-            self.token_estimate += int(usage.get("total_tokens") or (
-                sum(len(str(m.get("content", "")).split()) for m in prompt)
-                + len(str(raw).split())
-            ))
+            reported_total = (
+                usage.get("total_tokens")
+                or usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
+                or usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+                or usage.get("totalTokenCount")
+            )
+            estimated_total = sum(
+                estimate_tokens(
+                    str(message.get("content", "")),
+                    getattr(self, "provider", ""),
+                    getattr(self, "model_name", ""),
+                ) + 4
+                for message in prompt
+            ) + estimate_tokens(
+                str(raw),
+                getattr(self, "provider", ""),
+                getattr(self, "model_name", ""),
+            )
+            self.token_estimate += int(reported_total or estimated_total)
         except httpx.HTTPStatusError as e:
             # User‑friendly error messages for common HTTP errors
             if e.response.status_code == 429:
@@ -352,19 +433,6 @@ class LLM:
 
             assumptions = _as_list(data.get("assumptions"))
             unknowns = _as_list(data.get("unknowns"))
-            # Optional self-report: which skill (by name) the model
-            # believes it's following this turn. This is the backstop
-            # for the pre-filter matching in planner.py's
-            # _match_core_skills — that filter is a best-effort GUESS
-            # based on word overlap and can miss a genuinely relevant
-            # skill. Rather than relying solely on getting the filter
-            # right, the model can name a skill directly (it can see
-            # every core skill's name/description in the system prompt
-            # regardless of what the filter pre-selected), and agent.py
-            # promotes that skill into the active set for subsequent
-            # turns. Optional and additive — omitting it changes nothing.
-            skill_used = str(data.get("skill_used") or data.get("skill") or "").strip() or None
-
             # Multiple independent tool calls (new format)
             tools_array = data.get("tools")
             if isinstance(tools_array, list) and tools_array:
@@ -396,7 +464,6 @@ class LLM:
                         "tool_calls": tool_calls,
                         "assumptions": assumptions,
                         "unknowns": unknowns,
-                        "skill_used": skill_used,
                     }
 
             # Single tool call (old format)
@@ -410,7 +477,6 @@ class LLM:
                     }],
                     "assumptions": assumptions,
                     "unknowns": unknowns,
-                    "skill_used": skill_used,
                 }
 
             # Final answer (no tool call) — but only if the model actually
@@ -435,7 +501,6 @@ class LLM:
                     "tool_calls": [],
                     "assumptions": assumptions,
                     "unknowns": unknowns,
-                    "skill_used": skill_used,
                 }
 
         # --- XML tool calls (fallback) ---

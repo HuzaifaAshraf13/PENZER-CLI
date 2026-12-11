@@ -11,12 +11,6 @@ def validate_config() -> dict:
     return {"status": "error" if missing else "success", "missing": missing}
 
 
-def validate_skills() -> dict:
-    from agent.skills import load_all_skills
-
-    data = load_all_skills()
-    count = len(data.get("core", [])) + len(data.get("generated", []))
-    return {"status": "success", "skill_count": count}
 
 
 def validate_tools() -> dict:

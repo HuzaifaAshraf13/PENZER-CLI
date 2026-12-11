@@ -318,19 +318,6 @@ def _render_memory_details(details: dict[str, Any], compact: bool) -> list[str]:
     return lines
 
 
-def _render_skill_details(details: dict[str, Any], compact: bool) -> list[str]:
-    lines: list[str] = []
-    matched = details.get("matched_skills") or details.get("matched_core")
-    if matched:
-        if isinstance(matched, (list, tuple)):
-            lines.append(f"    • matched: {', '.join(str(item) for item in matched[:5])}")
-            if len(matched) > 5:
-                lines.append(f"    • and {len(matched) - 5} more…")
-        else:
-            lines.append(f"    • matched: {_short_text(matched, DETAIL_LIMIT_COMPACT)}")
-    return lines
-
-
 def _render_thinking_details(details: dict[str, Any], compact: bool) -> list[str]:
     lines: list[str] = []
     if details.get("goal"):
@@ -366,7 +353,6 @@ ActivityTimeline._DRAWER_HANDLERS = {
     "file_operation": _render_file_operation_details,
     "search": _render_search_details,
     "memory": _render_memory_details,
-    "skill": _render_skill_details,
     "thinking": _render_thinking_details,
     "plugin": _render_plugin_details,
     "tool": _render_tool_details,
@@ -408,10 +394,8 @@ def _drawer_heading(event_type: str) -> str:
         "file_operation": "📄 File Changes",
         "search": "🔍 Search",
         "memory": "🧠 Memory",
-        "skill": "✨ Skill matching",
         "thinking": "💭 Planning",
         "plugin": "🔌 Plugins",
-        "tool": "⚙ Skills",
         "summary": "✅ Summary",
     }.get(event_type, "• Other")
 
@@ -422,7 +406,6 @@ def _drawer_icon(event_type: str) -> str:
         "file_operation": "📄",
         "search": "🔍",
         "memory": "🧠",
-        "skill": "✨",
         "thinking": "💭",
         "plugin": "🔌",
         "tool": "⚙",

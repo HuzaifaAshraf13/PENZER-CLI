@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, patch
 
 from agent.agent import PenzerAgent
 import agent.agent as agent_module
-from agent.penzermodule import execution
+from agent.penzermodule import context, execution
 
 
 @dataclass(frozen=True)
@@ -86,6 +86,28 @@ CASES = (
         }),),
     ),
     EvalCase(
+        case_id="multi-step-recovery",
+        goal="Inspect the project config and agent budget, diagnose the failed unit check, then verify the corrected check.",
+        expected_tools=("file_editor", "terminal", "file_editor", "terminal"),
+        expected_answer_terms=("budget", "verified", "diagnostic"),
+        evidence_terms=("PENZER_CONTEXT_WINDOW", "ModuleNotFoundError", "MAX_RUNTIME_SECONDS", "diagnostic passed"),
+        max_tool_calls=4,
+        max_iterations=5,
+        turns=(
+            {"tool_calls": [{"id": "read-config", "name": "file_editor", "arguments": {"action": "read", "filepath": "env_config.py"}}]},
+            {"tool_calls": [{"id": "first-check", "name": "terminal", "arguments": {"command": "python -m unittest evals.test_context_engineering"}}]},
+            {"tool_calls": [{"id": "read-budget", "name": "file_editor", "arguments": {"action": "read", "filepath": "agent/config.py"}}]},
+            {"tool_calls": [{"id": "retry-check", "name": "terminal", "arguments": {"command": "python -m unittest evals.test_context_engineering"}}]},
+            {"content": "The project budget was verified and the diagnostic passed after addressing the missing module.", "tool_calls": []},
+        ),
+        tool_results=(
+            "PENZER_CONTEXT_WINDOW controls the configured model context window.",
+            "Error: ModuleNotFoundError: optional test module not installed",
+            "MAX_RUNTIME_SECONDS sets the agent execution budget.",
+            "diagnostic passed: all context engineering checks passed",
+        ),
+    ),
+    EvalCase(
         case_id="browser-no-results-stop",
         goal="Search for a source about a fictional object named QZX-991 and report if none is found.",
         expected_tools=("browser", "browser"),
@@ -115,6 +137,8 @@ class _ReplayLLM:
         self.token_estimate = 0
         self.call_count = 0
         self.model = _ReplayTransport()
+        self.model_name = "gpt-4o"
+        self.provider = "openai_compatible"
 
 
 def _case_metrics(agent: PenzerAgent, case: EvalCase, answer: str, llm_calls: int, mode: str) -> dict[str, Any]:
@@ -146,7 +170,6 @@ def _case_metrics(agent: PenzerAgent, case: EvalCase, answer: str, llm_calls: in
         "done": agent._done,
         "failed": agent._failed,
         "completion_status": "failed" if agent._failed else "done" if agent._done else "incomplete",
-        "active_skills": list(agent._matched_skills),
         "iterations": agent._iteration + 1,
         "llm_calls": llm_calls,
         "tool_calls": len(trace),
@@ -154,6 +177,28 @@ def _case_metrics(agent: PenzerAgent, case: EvalCase, answer: str, llm_calls: in
         "tool_successes": sum(bool(item.get("success")) for item in trace),
         "tool_failures": sum(not bool(item.get("success")) for item in trace),
         "tokens": max(0, int(getattr(agent.llm, "token_estimate", 0) - agent._tokens_before_run)),
+        "context_invocations": len(getattr(agent, "_context_invocation_metrics", [])),
+        "estimated_context_tokens": sum(
+            int(item.get("estimated_input_tokens", 0))
+            for item in getattr(agent, "_context_invocation_metrics", [])
+        ),
+        "estimated_peak_context_tokens": max(
+            (int(item.get("estimated_input_tokens", 0))
+             for item in getattr(agent, "_context_invocation_metrics", [])),
+            default=0,
+        ),
+        "actual_provider_prompt_tokens": sum(
+            int(item["actual_prompt_tokens"])
+            for item in getattr(agent, "_context_invocation_metrics", [])
+            if isinstance(item.get("actual_prompt_tokens"), int)
+        ) or None,
+        "context_compactions": getattr(agent, "_context_compaction_count", 0),
+        "memory_retrievals": getattr(agent, "_context_retrieval_count", 0),
+        "memory_cache_hits": getattr(agent, "_context_cached_memory_retrievals", 0),
+        "reconstruction_count": getattr(agent, "_context_reconstruction_count", 0),
+        "recovery_observation_count": len(
+            getattr(getattr(agent, "_context_state", None), "observation_records", [])
+        ),
         "elapsed_seconds": round(sum(float(item.get("elapsed_sec", 0.0)) for item in trace), 3),
         "expected_terms_present": expected_terms_present,
         "evidence_grounded": evidence_grounded,
@@ -174,16 +219,27 @@ async def _run_replay(case: EvalCase) -> dict[str, Any]:
 
     async def scripted_model(step: int, max_attempts: int = 2) -> dict | None:
         nonlocal turn_index, llm_calls
-        del step, max_attempts
+        del max_attempts
         llm_calls += 1
-        agent.llm.token_estimate += 100
+        messages = agent._msgs(step)
+        compiled_tokens = (
+            context.estimate_tokens(agent._system_prompt)
+            + sum(
+                context.estimate_tokens(str(message.get("content", ""))) + 4
+                for message in messages
+            )
+        )
         if turn_index >= len(case.turns):
-            return {"content": "", "tool_calls": []}
-        response = dict(case.turns[turn_index])
-        turn_index += 1
+            response = {"content": "", "tool_calls": []}
+        else:
+            response = dict(case.turns[turn_index])
+            turn_index += 1
+        response_tokens = context.estimate_tokens(json.dumps(response, ensure_ascii=False))
+        agent.llm.token_estimate += compiled_tokens + response_tokens
+        agent._context_invocation_metrics.append(dict(agent._context_metrics))
         return response
 
-    async def replay_tools(_agent, calls: list) -> list[tuple[str, float]]:
+    async def replay_tools(_agent, calls: list, on_start=None) -> list[tuple[str, float]]:
         nonlocal result_index
         results = []
         for _call in calls:
@@ -202,20 +258,21 @@ async def _run_replay(case: EvalCase) -> dict[str, Any]:
     agent._resume_state = {"goal": case.goal, "completed_steps": [], "blocked_steps": []}
     agent.history = [{"role": "user", "content": case.goal}]
     agent._bootstrap_plan(case.goal)
-    agent._active_skills = agent._match_core_skills(case.goal)
-    agent._matched_skills = [skill.name for skill in agent._active_skills]
-    if agent._active_skills:
-        agent._orchestrate_skills()
 
     try:
         with ExitStack() as stack:
             stack.enter_context(patch.object(agent, "_llm_with_retry", new=scripted_model))
             stack.enter_context(patch.object(agent, "_pre_iteration_tasks", new=AsyncMock()))
+            stack.enter_context(patch.object(agent, "_get_context_memory", return_value=""))
             stack.enter_context(patch.object(agent, "_persist_all"))
             stack.enter_context(patch.object(agent, "_flush_steps"))
             stack.enter_context(patch.object(agent, "_check_stop_conditions", wraps=agent._check_stop_conditions))
             stack.enter_context(patch.object(agent_module, "append_event"))
-            stack.enter_context(patch.object(agent_module, "update_skill_metric"))
+            stack.enter_context(patch.object(agent_module, "append_observation", side_effect=lambda **kwargs: {
+                "id": kwargs.get("execution_id"),
+                "timestamp": "2026-12-11T00:00:00",
+                **kwargs,
+            }))
             stack.enter_context(patch.object(execution, "tool_confidence", return_value=1.0))
             stack.enter_context(patch.object(execution, "maybe_auto_create_plugin", new=AsyncMock(return_value=False)))
             stack.enter_context(patch.object(execution, "run_speculative", new=replay_tools))
@@ -233,7 +290,7 @@ async def _run_live(case: EvalCase) -> dict[str, Any]:
     original_run_speculative = execution.run_speculative
     safe_browser_actions = {"search", "open", "snapshot", "content", "metadata", "wait", "tabs", "diagnostics"}
 
-    async def read_only_tools(current_agent, calls: list) -> list[tuple[str, float]]:
+    async def read_only_tools(current_agent, calls: list, on_start=None) -> list[tuple[str, float]]:
         rejected = []
         allowed = []
         allowed_indexes = []
@@ -280,6 +337,12 @@ async def run_evaluations(mode: str, case_ids: set[str] | None = None) -> dict[s
         "average_iterations": round(sum(result["iterations"] for result in results) / len(results), 2),
         "average_tool_calls": round(sum(result["tool_calls"] for result in results) / len(results), 2),
         "average_tokens": round(sum(result["tokens"] for result in results) / len(results), 2),
+        "average_estimated_context_tokens": round(
+            sum(result["estimated_context_tokens"] for result in results) / len(results), 2
+        ),
+        "average_context_invocations": round(
+            sum(result["context_invocations"] for result in results) / len(results), 2
+        ),
         "evidence_grounding_rate": round(sum(bool(result["evidence_grounded"]) for result in results) / len(results), 3),
         "results": results,
     }
