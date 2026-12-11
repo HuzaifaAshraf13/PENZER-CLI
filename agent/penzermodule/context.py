@@ -21,6 +21,7 @@ MAX_HISTORY_CHARS = 400_000      # ~100k tokens: compaction threshold
 KEEP_LAST_MESSAGES = max(KEEP_LAST, 24)
 TRIM_SUMMARY_MAX_TOKENS = 1024
 SUMMARY_CHARS_PER_MESSAGE = 600
+DEFAULT_CONTEXT_WINDOW = 128_000
 
 
 MODEL_CONTEXT_WINDOWS = (
@@ -80,7 +81,7 @@ def get_context_window(model_name: str = "", provider: str = "") -> int:
             return min(capacity, configured) if configured else capacity
     if "anthropic" in provider.lower() and "claude" in lowered:
         return min(200_000, configured) if configured else 200_000
-    return configured or 0
+    return configured or DEFAULT_CONTEXT_WINDOW
 
 
 @dataclass
@@ -497,11 +498,6 @@ def build_messages(agent: Any, step: int) -> list[dict]:
     model_name = str(getattr(getattr(agent, "llm", None), "model_name", ""))
     count_tokens = lambda value: estimate_tokens(value, provider, model_name)
     context_window = get_context_window(model_name, provider)
-    if context_window <= 0:
-        raise ContextBudgetExceeded(
-            f"Unknown context limit for model {model_name!r}; set "
-            "PENZER_CONTEXT_WINDOW to the provider's documented limit."
-        )
     system_text = str(getattr(agent, "_system_prompt", "") or "")
     requested_output_reservation = os.getenv("PENZER_OUTPUT_RESERVE", "2048")
     try:

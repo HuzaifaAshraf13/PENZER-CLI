@@ -21,7 +21,7 @@ Phase state machine — same shape as Claude Code's queryLoop: call model
 Planning lives in the conversation (system prompt), not in
 a parallel execution-queue data structure.
 """
-import ast, hashlib, json, logging, asyncio, signal, time, random, re, weakref
+import ast, hashlib, ipaddress, json, logging, asyncio, signal, time, random, re, weakref
 from typing import Any, Callable
 from collections import defaultdict, deque
 
@@ -713,6 +713,26 @@ class PenzerAgent:
         self._persist_resume_snapshot()
         self._belief["goal_progress"] = "in_progress"
         self._flush_steps()
+        if self._is_public_ip_request(user_input):
+            result = await self._execute_tool_calls(
+                [{
+                    "id": "public-ip-lookup",
+                    "name": "browser",
+                    "arguments": {
+                        "action": "open",
+                        "url": "https://api.ipify.org",
+                        "session_id": "agent1",
+                    },
+                }],
+                0,
+            )
+            if result is None:
+                self._failed = True
+                self._belief["goal_progress"] = "failed"
+                result = "I couldn't retrieve your public IP address from the IP lookup service."
+                self._record_step("give_up", result, reason="public_ip_lookup_failed")
+                self._persist_all()
+            return await self._finalize(user_input, result)
         result = await self._run_loop_safely()
         return await self._finalize(user_input, result)
 
@@ -923,6 +943,24 @@ class PenzerAgent:
             self._record_step("trusted_data", "Detected malformed tool payload instead of a final answer.", reason="malformed_tool_payload")
             self.history.append({"role": "user", "content": "The assistant response was not a valid final answer. Continue working on the task."})
             return None, empty
+
+        if (
+            text
+            and self._trace
+            and text.strip().rstrip(".!").casefold()
+            in {"done", "complete", "completed", "finished", "task complete", "task completed"}
+        ):
+            empty += 1
+            if empty >= 2:
+                return "I couldn't produce a substantive answer from the available tool results.", empty
+            self.history.append({
+                "role": "user",
+                "content": (
+                    "That is not a user-facing answer. Summarize the relevant tool "
+                    "result, or clearly state what information is missing."
+                ),
+            })
+            return None, empty
         
         # FIX #2: Force-stop enumeration on threshold, don't just nudge
         if any(word in self._goal.lower() for word in ("enumerate", "scan", "recon", "discover", "active host")):
@@ -953,17 +991,30 @@ class PenzerAgent:
         return None, empty
 
     def _extract_ip_answer(self, user_input: str, result: str) -> str | None:
-        q = (user_input or "").lower()
-        if not any(key in q for key in ("ip address", "ip adress", "my ip", "public ip", "what is my ip")):
+        if not self._is_public_ip_request(user_input):
             return None
         matches = re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", str(result or ""))
-        if not matches:
-            return None
-        candidates = [m for m in matches if not m.startswith(("127.", "10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.", "169.254."))]
-        if not candidates:
-            candidates = matches
-        ip = candidates[0]
-        return f"Your IP address is {ip}."
+        for match in matches:
+            try:
+                address = ipaddress.ip_address(match)
+            except ValueError:
+                continue
+            if address.version == 4 and address.is_global:
+                return f"Your public IP address is {address}."
+        return None
+
+    @staticmethod
+    def _is_public_ip_request(user_input: str) -> bool:
+        query = (user_input or "").lower()
+        has_ip_phrase = bool(re.search(
+            r"\b(?:what(?:'s| is)\s+)?(?:my\s+)?(?:public\s+)?ip(?:\s+address)?\b",
+            query,
+        ))
+        asks_about_self = any(
+            marker in query
+            for marker in ("my ip", "my ip address", "public ip", "what is my ip", "what's my ip")
+        )
+        return has_ip_phrase and asks_about_self
 
     def _network_scan_answer(self, goal: str, command: str, result: Any) -> str | None:
         """FIX #3: Better nmap output parsing — handle multiple formats"""
@@ -1208,6 +1259,21 @@ class PenzerAgent:
                 self._record_step("final_answer", answer[:200], reason="browser_access_blocked")
                 self._persist_all()
                 return answer
+
+            if ok and name == "browser":
+                direct_answer = self._extract_ip_answer(self._goal, str(raw))
+                if direct_answer:
+                    self._done = True
+                    self._direct_tool_answer = True
+                    self._belief["goal_progress"] = "complete"
+                    self.history.append({"role": "assistant", "content": direct_answer})
+                    self._record_step(
+                        "final_answer",
+                        direct_answer,
+                        reason="public_ip_lookup_complete",
+                    )
+                    self._persist_all()
+                    return direct_answer
 
             if ok and name == "terminal":
                 command_text = str(c.get("arguments", {}).get("command", "")).lower()

@@ -17,18 +17,111 @@ from agent.penzermodule.context import (
     reconstruct_context,
     trim_history,
 )
+from agent.penzermodule import execution
 from session.memory import append_observation, get_observation
 
 
 class ContextEngineeringTests(unittest.TestCase):
     def test_model_context_limits_and_fallback_tokens(self):
         self.assertGreater(get_context_window("claude-sonnet"), 128_000)
-        self.assertEqual(get_context_window("unknown-model"), 0)
+        self.assertEqual(get_context_window("unknown-model"), 128_000)
         self.assertGreater(estimate_tokens("one two three"), 0)
-        self.assertEqual(get_context_window("gemini-pro"), 0)
+        self.assertEqual(get_context_window("gemini-pro"), 128_000)
         with patch.dict(os.environ, {"PENZER_CONTEXT_WINDOW": "9999999"}):
             self.assertEqual(get_context_window("gpt-4o"), 128_000)
             self.assertEqual(get_context_window("custom-local-model"), 9_999_999)
+
+    def test_unknown_model_uses_default_window_for_simple_request(self):
+        class Agent:
+            _goal = "what is my ip"
+            _system_prompt = "Use available tools and answer from observed results."
+            _resume_state = {}
+            _context_state = ContextState(objective=_goal)
+            _context_memory_cache = {}
+            _context_retrieval_count = 0
+            _context_cached_memory_retrievals = 0
+            llm = SimpleNamespace(provider="openai_compatible", model_name="custom-model", model=None)
+            history = [{"role": "user", "content": _goal}]
+
+            def _get_context_memory(self):
+                return ""
+
+        agent = Agent()
+        messages = build_messages(agent, 0)
+        self.assertTrue(messages)
+        self.assertEqual(agent._context_metrics["context_window"], 128_000)
+
+    def test_public_ip_request_uses_browser_lookup_and_skips_ambiguous_model_answer(self):
+        class FakeLLM:
+            model_name = "gpt-4o"
+            provider = "openai"
+            token_estimate = 0
+
+        with (
+            patch.object(agent_module, "LLM", FakeLLM),
+            patch.object(agent_module, "remember_user_facts"),
+            patch.object(agent_module, "set_execution_state"),
+        ):
+            agent = PenzerAgent()
+        agent._goal = "what is my ip"
+        agent._context_state.objective = agent._goal
+        agent._get_context_memory = lambda: ""
+        agent._persist_resume_snapshot = lambda: None
+        agent._persist_all = lambda: None
+        agent._flush_steps = lambda: None
+        agent._record_step = lambda *_args, **_kwargs: None
+        agent._update_working_memory = lambda *_args, **_kwargs: None
+        agent._finalize = AsyncMock(side_effect=lambda _goal, result: result)
+        browser_result = '{"status":"success","data":{"text":"8.8.8.8"}}'
+
+        with (
+            patch.object(
+                execution,
+                "run_speculative",
+                new=AsyncMock(return_value=[(browser_result, 0.01)]),
+            ),
+            patch.object(agent_module, "append_event"),
+            patch.object(
+                agent_module,
+                "append_observation",
+                return_value={"timestamp": "now", "id": "public-ip-lookup"},
+            ),
+        ):
+            result = asyncio.run(agent._run_with_memory_scope("what is my ip"))
+
+        self.assertEqual(result, "Your public IP address is 8.8.8.8.")
+        self.assertEqual(agent._trace[0]["tool"], "browser")
+        self.assertEqual(agent._trace[0]["args"]["url"], "https://api.ipify.org")
+        agent._finalize.assert_awaited_once()
+
+    def test_generic_done_after_tools_is_not_accepted_as_final_answer(self):
+        class FakeLLM:
+            model_name = "gpt-4o"
+            provider = "openai"
+            token_estimate = 0
+
+        with patch.object(agent_module, "LLM", FakeLLM):
+            agent = PenzerAgent()
+        agent._goal = "what is my ip"
+        agent._trace = [{"tool": "browser", "success": True}]
+
+        result, empty = agent._handle_empty_calls("Done.", 0)
+
+        self.assertIsNone(result)
+        self.assertEqual(empty, 1)
+        self.assertIn("not a user-facing answer", agent.history[-1]["content"])
+
+    def test_ip_extraction_rejects_private_and_invalid_addresses(self):
+        class FakeLLM:
+            model_name = "gpt-4o"
+            provider = "openai"
+            token_estimate = 0
+
+        with patch.object(agent_module, "LLM", FakeLLM):
+            agent = PenzerAgent()
+
+        self.assertIsNone(agent._extract_ip_answer("what is my ip", "192.168.1.10"))
+        self.assertIsNone(agent._extract_ip_answer("what is my ip", "999.999.999.999"))
 
     def test_build_messages_preserves_goal_and_recent_messages(self):
         class Agent:
