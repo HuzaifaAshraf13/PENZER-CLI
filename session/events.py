@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 EVENTS_PATH = Path(".penzer") / "events.jsonl"
 _SECRET_RE = re.compile(
@@ -32,7 +39,15 @@ def append_event(event_type: str, run_id: str, payload: dict | None = None) -> d
     }
     EVENTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     with EVENTS_PATH.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(event, ensure_ascii=True, sort_keys=True) + "\n")
+        if fcntl is not None:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        try:
+            stream.write(json.dumps(event, ensure_ascii=True, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        finally:
+            if fcntl is not None:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
     return event
 
 
@@ -64,6 +79,35 @@ def pending_tool_calls(run_id: str) -> list[dict]:
         elif event.get("event_type") in terminal_types:
             pending.pop(key, None)
     return list(pending.values())
+
+
+def completed_tool_calls(run_id: str) -> list[dict]:
+    started = {}
+    completed = []
+    terminal_types = {"tool_finished", "tool_blocked"}
+    for event in load_events(run_id):
+        payload = event.get("payload") or {}
+        key = payload.get("idempotency_key")
+        if not key:
+            continue
+        if event.get("event_type") == "tool_started":
+            started[key] = payload
+        elif event.get("event_type") in terminal_types:
+            call = started.pop(key, None)
+            if call:
+                completed.append(call)
+    return completed
+
+
+def tool_call_fingerprint(tool_name: str, arguments: object) -> str:
+    value = json.dumps(
+        {"tool": str(tool_name), "arguments": arguments},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=str,
+    )
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def resolve_pending_tool(run_id: str, pending: dict, decision: str) -> dict:

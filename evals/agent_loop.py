@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, patch
 
 from agent.agent import PenzerAgent
 import agent.agent as agent_module
-from agent.penzermodule import context, execution
+from agent.penzermodule import context, execution, intent
 
 
 @dataclass(frozen=True)
@@ -83,6 +83,27 @@ CASES = (
         tool_results=(json.dumps({
             "status": "success",
             "data": {"stdout": "Penzer diagnostic: green", "exit_code": 0},
+        }),),
+    ),
+    EvalCase(
+        case_id="explicit-local-network-scan",
+        goal="Scan my local network 192.168.1.0/24 and report active hosts.",
+        expected_tools=("terminal",),
+        expected_answer_terms=("active hosts", "192.168.1.1"),
+        evidence_terms=("nmap scan report", "host is up"),
+        max_tool_calls=1,
+        max_iterations=2,
+        turns=(
+            {"tool_calls": [{"id": "local-scan", "name": "terminal", "arguments": {
+                "command": "nmap -sn 192.168.1.0/24",
+            }}]},
+        ),
+        tool_results=(json.dumps({
+            "status": "success",
+            "data": {
+                "stdout": "Nmap scan report for router (192.168.1.1)\nHost is up",
+                "exit_code": 0,
+            },
         }),),
     ),
     EvalCase(
@@ -251,6 +272,7 @@ async def _run_replay(case: EvalCase) -> dict[str, Any]:
         return results
 
     agent._goal = case.goal
+    agent._tools_allowed = intent.allows_tool_execution(case.goal)
     agent._run_start_time = time.time()
     agent._max_iter = case.max_iterations
     agent._tokens_before_run = start_tokens

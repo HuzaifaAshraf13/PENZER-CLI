@@ -811,13 +811,21 @@ async def main(task: str | None = None, json_mode: bool = False):
         agent = await PenzerAgent().async_init()
         console.print("[bold green]✓ Ready[/bold green]")
         console.print("[dim]Type a task or run [dark_red]/help[/dark_red] for commands.[/dim]\n")
+        recovery_record = agent.get_latest_task_record()
+        if recovery_record and recovery_record.get("status") in {
+            "interrupted", "in_progress", "failed", "awaiting_user_input",
+        }:
+            console.print(
+                f"[yellow]Saved task available ({recovery_record.get('status')}): "
+                f"{recovery_record.get('goal', '')}[/yellow]"
+            )
+            console.print("[dim]Use 'continue' or /resume to review it; it will not run automatically.[/dim]\n")
         maybe_notify_update()
         while True:
             try:
                 user_input = (await terminal_ui.get_input()).strip()
             except (EOFError, KeyboardInterrupt):
-                agent.clear_session()
-                console.print("\n[dim]Session cleared. Memory retained.[/dim]")
+                console.print("\n[dim]Session closed. Conversation and task state retained.[/dim]")
                 break
             if not user_input:
                 continue
@@ -826,8 +834,7 @@ async def main(task: str | None = None, json_mode: bool = False):
                 continue
             user_input = normalize_command(user_input)
             if user_input.lower() in ("exit", "quit"):
-                agent.clear_session()
-                console.print("[dim]Session cleared. Memory retained.[/dim]")
+                console.print("[dim]Session closed. Conversation and task state retained.[/dim]")
                 break
             if user_input.lower() == "help":
                 display_help()
@@ -931,15 +938,23 @@ async def main(task: str | None = None, json_mode: bool = False):
                 console.print(InteractiveTerminal.format_jobs(jobs))
                 continue
             if user_input.lower() == "resume":
-                from session.memory import load_last_run
-                snapshot = load_last_run()
-                if not snapshot:
+                record = agent.get_latest_task_record()
+                if not record or record.get("status") == "completed":
                     console.print("[dim]No interrupted task to resume.[/dim]")
                     continue
+                context_state = record.get("context_state") or {}
+                resume_state = record.get("resume_state") or context_state.get("last_execution_state") or {}
+                if record.get("status") == "awaiting_user_input":
+                    console.print(Panel(
+                        agent.get_task_recovery_summary(),
+                        title="Task Recovery Needs Review",
+                        border_style="yellow",
+                    ))
+                    continue
                 console.print(Panel(
-                    f"Last interrupted goal: [bold]{snapshot.get('goal','')}[/bold]\n"
-                    f"Current step: [bold]{snapshot.get('resume_state', {}).get('current_step','')}[/bold]\n"
-                    f"Blocked: [bold]{', '.join(snapshot.get('resume_state', {}).get('blocked_steps', [])) or 'none'}[/bold]",
+                    f"Last interrupted goal: [bold]{record.get('goal','')}[/bold]\n"
+                    f"Current step: [bold]{resume_state.get('current_step','')}[/bold]\n"
+                    f"Blocked: [bold]{', '.join(resume_state.get('blocked_steps', [])) or 'none'}[/bold]",
                     title="Resume Preview",
                     border_style="dark_red",
                 ))
@@ -958,8 +973,7 @@ async def main(task: str | None = None, json_mode: bool = False):
                     console.show_cursor(True)
                     console.file.flush()
                     console.print("\n[yellow]Interrupted.[/yellow]")
-                    agent.clear_session()
-                    console.print("[dim]Session cleared. Memory retained.[/dim]")
+                    console.print("[dim]Task state retained for recovery.[/dim]")
                     return
                 except Exception as e:
                     console.show_cursor(True)
@@ -1129,8 +1143,7 @@ async def main(task: str | None = None, json_mode: bool = False):
                 console.show_cursor(True)
                 console.file.flush()
                 console.print("\n[yellow]Interrupted.[/yellow]")
-                agent.clear_session()
-                console.print("[dim]Session cleared. Memory retained.[/dim]")
+                console.print("[dim]Task state retained for recovery.[/dim]")
                 return
             except Exception as e:
                 # Without this, any error from agent.run() — a flaky LLM

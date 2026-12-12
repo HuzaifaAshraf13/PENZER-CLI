@@ -547,7 +547,11 @@ def build_messages(agent: Any, step: int) -> list[dict]:
     truncation_events = int(state_text != complete_state_text)
     state_cost = count_tokens(state_text) + 4
     memory_getter = getattr(agent, "_get_context_memory", None)
-    memory_text = memory_getter() if callable(memory_getter) else ""
+    try:
+        memory_text = memory_getter() if callable(memory_getter) else ""
+    except Exception:
+        logger.exception("Context memory retrieval failed; compiling without retrieved memory")
+        memory_text = ""
     memory_message = None
     memory_message_cost = 0
     if memory_text:
@@ -586,10 +590,13 @@ def build_messages(agent: Any, step: int) -> list[dict]:
             "objective", "objective", objective, importance=1, relevance=1,
             dependency=1, index=-1,
         )
+    objective_group = next(
+        (group for index, group in groups if index == objective_group_index),
+        None,
+    )
     objective_cost = (
-        sum(count_tokens(str(message.get("content", ""))) + 4
-            for message in groups[objective_group_index][1])
-        if objective_group_index is not None else count_tokens(objective) + 4
+        sum(count_tokens(str(message.get("content", ""))) + 4 for message in objective_group)
+        if objective_group is not None else count_tokens(objective) + 4
     )
     if objective_cost + state_cost > remaining:
         raise ContextBudgetExceeded(
@@ -600,9 +607,8 @@ def build_messages(agent: Any, step: int) -> list[dict]:
     selected_groups: list[tuple[int, list[dict[str, Any]]]] = []
     used_fingerprints: set[str] = set()
     used_tokens = state_cost
-    if objective_group_index is not None:
-        objective_group = groups[objective_group_index]
-        selected_groups.append(objective_group)
+    if objective_group is not None:
+        selected_groups.append((objective_group_index, objective_group))
         used_tokens += objective_cost
         if objective_candidate:
             used_fingerprints.add(objective_candidate.fingerprint())
@@ -620,9 +626,15 @@ def build_messages(agent: Any, step: int) -> list[dict]:
     if include_memory:
         used_tokens += memory_message_cost
 
+    recent_group_indexes = {index for index, _ in groups[-12:]}
     ranked = sorted(
-        (item for item in candidates if item.index != objective_group_index),
+        (
+            item for item in candidates
+            if item.index != objective_group_index
+            and (item.index in recent_group_indexes or item.score() >= 0.4)
+        ),
         key=lambda item: (
+            -(1 if item.index in recent_group_indexes else 0),
             -item.score(),
             -item.index,
         ),

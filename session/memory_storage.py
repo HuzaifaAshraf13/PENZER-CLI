@@ -189,6 +189,12 @@ def _atomic_write_json(path: Path, value: any, *, compact: bool = False) -> None
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_name, path)
+        if os.name == "posix":
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -424,7 +430,7 @@ def save_history(history: list) -> None:
     with _lock():
         data = _load()
         data["history"] = history[-MAX_HISTORY:]
-        _save(data)
+        _save(data, sections=("history",), write_legacy=False)
 
 
 def clear_history() -> None:

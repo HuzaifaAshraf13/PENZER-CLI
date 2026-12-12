@@ -13,6 +13,7 @@ from agent.config import (
     MAX_TOKENS_PER_RUN,
 )
 from session.memory import save_history
+from session.events import tool_call_fingerprint
 from agent.penzermodule import context, execution
 
 
@@ -140,8 +141,85 @@ async def run_loop(agent: Any) -> str:
 
         calls = response.get("tool_calls") or []
         text = response.get("content", "").strip()
+        if calls and not getattr(agent, "_tools_allowed", False):
+            logger.warning("Ignoring proposed tool calls for a conversational/non-action request")
+            if getattr(agent, "_tool_intent_retries", 0) >= 1:
+                if text:
+                    result, empty = agent._handle_empty_calls(text, empty)
+                    if result is not None:
+                        return result
+                agent.history.append({
+                    "role": "assistant",
+                    "content": "I can help with that conversationally without using tools.",
+                })
+                agent._done = True
+                agent._belief["goal_progress"] = "complete"
+                return "I can help with that conversationally without using tools."
+            agent._tool_intent_retries = getattr(agent, "_tool_intent_retries", 0) + 1
+            agent.history.append({
+                "role": "assistant",
+                "content": "A tool call was proposed but not executed because this request does not require tools.",
+            })
+            agent.history.append({
+                "role": "user",
+                "content": "Answer the current request directly using conversation context. Do not call tools.",
+            })
+            continue
+        if calls and getattr(agent, "_recovered_tool_calls", None):
+            unseen_calls = []
+            unresolved_repeats = []
+            for call in calls:
+                fingerprint = tool_call_fingerprint(
+                    call.get("name", ""), call.get("arguments", {}),
+                )
+                if fingerprint not in agent._recovered_tool_calls:
+                    unseen_calls.append(call)
+                    continue
+                prior = agent._recovered_tool_results.get(fingerprint)
+                if not isinstance(prior, dict) or "result" not in prior:
+                    unresolved_repeats.append(call)
+                    continue
+                agent.history.append({
+                    "role": "assistant",
+                    "content": (
+                        f"Recovered the prior {call.get('name', 'tool')} result; "
+                        "the identical tool call was not executed again."
+                    ),
+                })
+                agent.history.append({
+                    "role": "tool",
+                    "tool_call_id": call.get("id", call.get("name", "tool")),
+                    "content": agent._fmt_tool_output(
+                        str(call.get("name", "")),
+                        call.get("arguments", {}),
+                        prior.get("result"),
+                        prior.get("status") != "failed",
+                        0.0,
+                    ),
+                })
+            if unresolved_repeats:
+                names = ", ".join(sorted({
+                    str(call.get("name", "tool")) for call in unresolved_repeats
+                }))
+                agent._resume_state["needs_confirmation"] = True
+                agent._final_status = "awaiting_user_input"
+                agent._context_state.status = "awaiting_user_input"
+                agent._context_state.pending_actions = [
+                    f"Review the recorded {name} call; its result was not persisted."
+                    for name in sorted({
+                        str(call.get("name", "tool")) for call in unresolved_repeats
+                    })
+                ]
+                agent._persist_all()
+                return (
+                    "Recovery paused: a prior tool call is recorded as executed, "
+                    f"but its result is unavailable ({names}). It was not repeated."
+                )
+            calls = unseen_calls
+            if not calls and not text:
+                continue
         calls = execution.route_web_requests_to_browser(agent._goal, calls)
-        if (not calls and text and not getattr(agent, "_evidence_nudged", False)
+        if (agent._tools_allowed and not calls and text and not getattr(agent, "_evidence_nudged", False)
                 and not agent._trace[agent._resume_boundary_trace_len:]
                 and execution.is_web_goal(agent._goal)):
             agent._evidence_nudged = True

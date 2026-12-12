@@ -359,13 +359,13 @@ def load_checkpoints(run_id: str | None = None) -> list[dict]:
     return list(checkpoints)
 
 
-def mark_checkpoints_completed(run_id: str) -> None:
+def mark_checkpoints_completed(run_id: str, status: str = "completed") -> None:
     with _lock():
         data = _load()
         changed = False
         for checkpoint in data.get("checkpoints", []):
             if checkpoint.get("run_id") == run_id:
-                checkpoint["status"] = "completed"
+                checkpoint["status"] = status
                 changed = True
         if changed:
             _save(data, sections=("checkpoints",), write_legacy=False)

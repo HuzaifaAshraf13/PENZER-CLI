@@ -19,7 +19,7 @@ cli.py
   └── PenzerAgent (agent/agent.py)
        ├── LLM adapter (agent/llm.py)
        ├── context-compiled system prompt (agent/system_prompts.py)
-       ├── agent loop and stop policies (agent/penzermodule/loop.py)
+       ├── intent-aware loop and stop policies (agent/penzermodule/loop.py, intent.py)
        ├── tool routing and dispatch (agent/penzermodule/execution.py)
        │    ├── terminal, browser, file editor (tools/)
        │    ├── memory (session/)
@@ -32,14 +32,20 @@ cli.py
 1. `cli.py` starts an interactive session or runs a supplied task
    non-interactively.
 2. `PenzerAgent` loads conversation history, memory, plugins, and runtime state.
-3. The agent builds model context, requests a response, and normalizes proposed
-   tool calls.
-4. `agent/penzermodule/loop.py` governs iterations, stop conditions, and
-   checkpoints. `agent/penzermodule/execution.py` routes and dispatches tools.
+3. The agent retrieves scoped memory and compiles recent conversation, tool
+   observations, and active task state into a bounded model context.
+4. `agent/penzermodule/intent.py` classifies whether the current request permits
+   tools; `agent/penzermodule/loop.py` enforces that boundary while governing
+   iterations, stop conditions, and checkpoints. `agent/penzermodule/execution.py`
+   routes and dispatches permitted tools.
 5. Tool results are added back to the conversation. The loop continues until
    completion, interruption, or a budget/health stop.
-6. The agent finalizes the response and persists applicable history, memory,
-   checkpoints, and run steps.
+6. Conversation history, the task snapshot, a task checkpoint, and run steps are
+   persisted during execution. Finalization records the terminal task status;
+   closing the CLI does not clear these records.
+7. On startup, Penzer loads saved history and identifies the latest task record.
+   It reports recoverable work without executing it; an explicit continuation
+   request is required to resume.
 
 ## Source map
 
@@ -51,6 +57,7 @@ cli.py
 | `agent/llm.py` | Async HTTP interface for OpenAI-compatible APIs, Anthropic, and Gemini; response parsing and retry behavior |
 | `agent/system_prompts.py` | System prompt and context construction |
 | `agent/penzermodule/loop.py` | Model/tool iteration, stop conditions, and per-iteration tasks |
+| `agent/penzermodule/intent.py` | Deterministic conversation/action/continuation intent checks guarding tool execution |
 | `agent/penzermodule/execution.py` | Direct tool registry, confidence scoring, tool routing, parallel/sequential dispatch, and plugin dispatch |
 | `agent/penzermodule/resource_monitor.py` | Resource monitoring used by agent execution |
 | `tools/terminal/` | Foreground/background terminal operations, job tracking, and session working directories |
@@ -60,7 +67,8 @@ cli.py
 | `tools/plugins/` | Plugin validation, discovery, subprocess execution, and plugin runner |
 | `session/memory.py` | Memory-facing API and re-exports, scoped context assembly, checkpoints, and run steps |
 | `session/memory_core.py`, `session/memory_graph.py`, `session/memory_scope.py`, `session/memory_storage.py` | Scope-aware episodic/semantic/fact retrieval, temporal graph memory, scope rules, and JSON persistence |
-| `session/events.py`, `agent/activity_timeline.py`, `ui/terminal.py` | Event/activity reporting and terminal presentation |
+| `session/events.py` | Durable tool-start/completion journal used to reconcile interrupted executions |
+| `agent/activity_timeline.py`, `ui/terminal.py` | Activity reporting and terminal presentation |
 | `evals/agent_loop.py` | Deterministic replay and explicitly opted-in live agent-loop evaluations |
 | `setup.py`, `setup.sh`, `requirements.txt` | Package metadata, Linux setup launcher, and pinned dependencies |
 
@@ -107,6 +115,12 @@ cli.py
   runtime but is not currently justified by the observed data size; no
   embedding model is bundled, so retrieval intentionally does not claim
   embedding-based vector similarity.
+- Active task snapshots are atomically replaced at `.penzer/last_run.json`;
+  checkpoints, conversation history, run steps, and full tool observations use
+  the existing project-local memory store. Tool-start and terminal events are
+  fsynced in `.penzer/events.jsonl`. A journal entry with no durable result is
+  treated as uncertain and is never replayed automatically; recovery pauses
+  for user review.
 
 ## Configuration and runtime data
 
