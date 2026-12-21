@@ -28,6 +28,7 @@ from collections import defaultdict, deque
 from agent.llm import LLM
 from session.memory import (
     load_history, save_history, clear_history,
+    PersistenceError,
     MemoryManager, make_scope, reset_memory_scope, set_memory_scope,
     append_observation, get_observation, get_observations, load_checkpoints,
     add_checkpoint, mark_checkpoints_completed,
@@ -184,6 +185,7 @@ class PenzerAgent:
         self._failed: bool = False
         self._shutdown: bool = False
         self._budget_prompted: bool = False
+        self._persistence_failed: bool = False
         self._direct_tool_answer: bool = False
         self._steps:         list = []
         self._pending_steps: list = []
@@ -235,15 +237,24 @@ class PenzerAgent:
         self.tools.setdefault("memory", "builtin")
         return self
 
-    def _persist_all(self) -> None:
+    def _persist_all(self) -> bool:
         set_execution_state({"state": self._resume_state})
+        success = True
         try:
-            save_history(self.history)
+            if save_history(self.history) is False:
+                success = False
+                self._persistence_failed = True
         except Exception:
             logger.exception("Could not persist conversation history")
-        self._persist_task_checkpoint()
-        self._persist_resume_snapshot()
-        self._flush_steps()
+            success = False
+            self._persistence_failed = True
+        if not self._flush_steps():
+            success = False
+        if not self._persist_task_checkpoint():
+            success = False
+        if not self._persist_resume_snapshot():
+            success = False
+        return success
 
     # ------------------------------------------------------------------
     # Step log / memory
@@ -260,14 +271,20 @@ class PenzerAgent:
             self._safe_status(description)
         return step
 
-    def _flush_steps(self) -> None:
+    def _flush_steps(self) -> bool:
         if not self._pending_steps:
-            return
+            return True
         try:
-            _append_steps_to_disk(self._run_id, self._pending_steps)
+            saved = _append_steps_to_disk(self._run_id, self._pending_steps)
+            if saved is False:
+                self._persistence_failed = True
+                return False
             self._pending_steps = []
+            return True
         except Exception as e:
-            logger.error("Flush steps: %s", e)
+            logger.error("Flush steps failed: %s", e)
+            self._persistence_failed = True
+            return False
 
     def _task_status(self) -> str:
         if self._failed:
@@ -278,10 +295,12 @@ class PenzerAgent:
             return "awaiting_user_input"
         return self._final_status or "in_progress"
 
-    def _persist_task_checkpoint(self) -> None:
+    def _persist_task_checkpoint(self) -> bool:
         if not self._goal:
-            return
+            return True
         status = self._task_status()
+        if status == "completed":
+            status = "in_progress"
         self._context_state.status = status
         self._context_state.last_execution_state = dict(self._resume_state)
         completed_steps = self._resume_state.get("completed_steps", [])
@@ -296,7 +315,7 @@ class PenzerAgent:
                 str(item) for item in blocked_steps
             ])
         try:
-            add_checkpoint({
+            saved = add_checkpoint({
                 "run_id": self._run_id,
                 "iteration": self._iteration,
                 "goal": self._goal,
@@ -315,8 +334,14 @@ class PenzerAgent:
                 },
                 "context_state": self._context_state.checkpoint(),
             })
+            if saved is False:
+                self._persistence_failed = True
+                return False
+            return True
         except Exception:
             logger.exception("Could not persist task checkpoint")
+            self._persistence_failed = True
+            return False
 
     def _get_uncertain_tool_calls(
         self, run_id: str, trace: list | None = None,
@@ -830,16 +855,26 @@ class PenzerAgent:
         if self._resume_state:
             set_execution_state({"state": self._resume_state})
 
-    def _persist_resume_snapshot(self) -> None:
+    def _persist_resume_snapshot(self, *, allow_completed: bool = False) -> bool:
         try:
-            save_last_run({
+            status = self._task_status()
+            done = self._done
+            failed = self._failed
+            if allow_completed:
+                status = "completed"
+                done = True
+                failed = False
+            if status == "completed" and not allow_completed:
+                status = "in_progress"
+                done = False
+            saved = save_last_run({
                 "goal": self._goal, "run_id": self._run_id, "iteration": self._iteration,
-                "status": self._task_status(),
+                "status": status,
                 "history_version": self._history_version, "history": self.history, "trace": self._trace,
                 "resume_state": self._resume_state,
                 "resume_boundary_trace_len": self._resume_boundary_trace_len,
                 "resume_boundary_history_len": self._resume_boundary_history_len,
-                "belief": self._belief, "done": self._done, "failed": self._failed,
+                "belief": self._belief, "done": done, "failed": failed,
                 "complexity_score": self._complexity_score, "is_complex_task": self._is_complex_task,
                 "max_iter": self._max_iter, "system_prompt": self._system_prompt,
                 "memory_session_id": self._memory_session_id,
@@ -848,8 +883,14 @@ class PenzerAgent:
                 "working_mem": list(self._working_mem), "steps": self._steps,
                 "context_state": self._context_state.checkpoint(),
             })
+            if saved is False:
+                self._persistence_failed = True
+                return False
+            return True
         except Exception as e:
-            logger.error("Persist snapshot: %s", e)
+            logger.error("Persist snapshot failed: %s", e)
+            self._persistence_failed = True
+            return False
 
     async def _trim(self) -> None:
         await context.trim_history(self)
@@ -865,15 +906,20 @@ class PenzerAgent:
             self._context_state.pending_actions = context.retain_critical([
                 str(item) for item in self._resume_state.get("blocked_steps", [])
             ])
-            add_checkpoint({
+            saved = add_checkpoint({
                 "timestamp": datetime.now().isoformat(), "run_id": self._run_id,
                 "iteration": iteration, "goal": self._goal,
                 "belief": self._belief["goal_progress"], "trace_len": len(self._trace), "resources": self._monitor.stats(),
                 "context_state": self._context_state.checkpoint(),
             })
-            self._persist_resume_snapshot()
+            if saved is False:
+                self._persistence_failed = True
+                return False
+            return self._persist_resume_snapshot()
         except Exception as e:
             logger.warning("Checkpoint failed at iter %d: %s", iteration, e)
+            self._persistence_failed = True
+            return False
 
     async def resume_last_task(self, user_input: str | None = None) -> str:
         snapshot = load_last_run()
@@ -1123,21 +1169,28 @@ class PenzerAgent:
         task actually completed — every other return path (interrupted,
         rate-limited, resource-limited, iteration-limited) keeps it so
         resume_last_task() can pick it back up."""
-        self._flush_steps()
+        completion_requested = self._done and not self._failed
+        if completion_requested:
+            self._done = False
+            self._final_status = "in_progress"
         try:
-            status = self._task_status()
-            if status == "in_progress":
-                status = "interrupted"
-            self._final_status = status
             if self._trace:
                 tool_seq = " -> ".join(t["tool"] for t in self._trace)
                 outcome  = "success" if any(t["success"] for t in self._trace) else "failure"
-                remember_episodic(event=f"Goal: {user_input[:60]} | Tools: {tool_seq}", outcome=outcome,
-                                   importance=min(1.0, len(self._trace) * 0.15), task_type=user_input[:40],
-                                   iterations_used=self._iteration + 1)
+                try:
+                    remember_episodic(
+                        event=f"Goal: {user_input[:60]} | Tools: {tool_seq}",
+                        outcome=outcome,
+                        importance=min(1.0, len(self._trace) * 0.15),
+                        task_type=user_input[:40],
+                        iterations_used=self._iteration + 1,
+                    )
+                except Exception:
+                    logger.exception("Could not persist episodic task memory")
+                    self._persistence_failed = True
             if get_activity_timeline() is not None:
                 self._emit_activity("summary", "Run summary",
-                    message="Completed successfully." if self._done else "Run finished with partial progress.",
+                    message="Completed successfully." if completion_requested else "Run finished with partial progress.",
                     status="success",
                     details={"iterations": self._iteration + 1, "tools_used": len(self._trace)})
             # Evaluate completion whenever any tool ran at all — not just
@@ -1165,13 +1218,50 @@ class PenzerAgent:
                 )
             if self._is_complex_task and should_consolidate():
                 self._spawn_background(consolidate_memory(self.llm), "consolidate_memory")
-            save_history(self.history)
-            self._persist_all()
-            mark_checkpoints_completed(self._run_id, status=self._task_status())
-            if self._done:
-                clear_last_run()
         except Exception:
             logger.exception("Error during _finalize bookkeeping")
+            self._persistence_failed = True
+
+        persisted = self._persist_all()
+        if not persisted:
+            self._persistence_failed = True
+
+        if completion_requested and persisted and not self._persistence_failed:
+            try:
+                if not self._persist_resume_snapshot(allow_completed=True):
+                    self._persistence_failed = True
+                elif mark_checkpoints_completed(self._run_id, status="completed") is False:
+                    self._persistence_failed = True
+            except Exception:
+                logger.exception("Could not persist completed task state")
+                self._persistence_failed = True
+
+        if completion_requested and not self._persistence_failed:
+            self._done = True
+            self._failed = False
+            self._final_status = "completed"
+            self._belief["goal_progress"] = "complete"
+            try:
+                clear_last_run()
+            except PersistenceError:
+                logger.exception("Could not clear completed task snapshot")
+                result = (
+                    f"{result}\n\n[Warning: the completed task is saved, but its snapshot "
+                    "could not be cleared.]"
+                )
+        elif self._persistence_failed:
+            self._done = False
+            self._failed = True
+            self._final_status = "failed"
+            self._belief["goal_progress"] = "failed"
+            try:
+                self._persist_all()
+            except Exception:
+                logger.exception("Could not persist failure status after a persistence error")
+            result = (
+                f"{result}\n\n[Warning: task state could not be fully saved. "
+                "The task is not recorded as durably completed; review recovery state before continuing.]"
+            )
         return result
 
     def _record_conversational_turn(self, user_input: str, answer: str) -> str:
@@ -1183,7 +1273,16 @@ class PenzerAgent:
         ])
         self._done = True
         self._belief["goal_progress"] = "complete"
-        save_history(self.history)
+        try:
+            if save_history(self.history) is False:
+                raise PersistenceError("Conversation history was not saved")
+        except PersistenceError:
+            logger.exception("Could not persist conversational history")
+            self._done = False
+            self._failed = True
+            self._persistence_failed = True
+            self._belief["goal_progress"] = "failed"
+            return f"{answer}\n\n[Warning: this conversation turn could not be saved to history.]"
         return answer
 
     # ------------------------------------------------------------------
@@ -1518,15 +1617,24 @@ class PenzerAgent:
                                  "execution_id": f"{self._run_id}:{journal_key(index, c)}"})
             action_desc = self._fmt_action(name, c.get("arguments", {}))
             execution_id = f"{self._run_id}:{journal_key(index, c)}"
-            observation = append_observation(
-                run_id=self._run_id,
-                execution_id=execution_id,
-                tool_name=name,
-                status="ok" if ok else "failed",
-                result=raw,
-                args=c.get("arguments", {}),
-                task=self._goal,
-            )
+            try:
+                observation = append_observation(
+                    run_id=self._run_id,
+                    execution_id=execution_id,
+                    tool_name=name,
+                    status="ok" if ok else "failed",
+                    result=raw,
+                    args=c.get("arguments", {}),
+                    task=self._goal,
+                )
+            except PersistenceError:
+                logger.exception("Could not persist tool observation")
+                self._persistence_failed = True
+                observation = {
+                    "timestamp": "",
+                    "id": execution_id,
+                    "persistence_error": "tool observation was not durable",
+                }
             append_event("tool_finished" if ok else "tool_blocked", self._run_id, {
                 "idempotency_key": journal_key(index, c),
                 "tool_name": name,
@@ -2044,10 +2152,26 @@ class PenzerAgent:
     # Session lifecycle / metrics
     # ------------------------------------------------------------------
     def clear_session(self) -> None:
+        original_history = list(self.history)
+        history_clear_attempted = False
+        try:
+            history_clear_attempted = True
+            if clear_history() is False:
+                raise PersistenceError("Conversation history was not cleared")
+            if clear_last_run() is False:
+                raise PersistenceError("Task snapshot was not cleared")
+        except PersistenceError as exc:
+            logger.exception("Could not fully clear the persisted session")
+            if history_clear_attempted:
+                try:
+                    save_history(original_history)
+                except PersistenceError:
+                    logger.exception("Could not restore history after a partial session clear")
+            raise PersistenceError(
+                "Session was not cleared completely; remaining persisted data is preserved for recovery."
+            ) from exc
         self.history.clear()
         self._reset()
-        clear_history()
-        clear_last_run()
 
     def get_metrics(self) -> dict:
         recent_steps = self.get_steps(5)

@@ -27,6 +27,10 @@ cycle anywhere in the memory system goes through this, not a raw lock
 directly. It tracks nesting depth so a function that calls _load()
 and/or _save() from within its own `with _lock():` scope doesn't
 self-deadlock on a fresh flock() call.
+
+MULTI-FILE SAVES: `_save()` stages each JSON replacement and its rollback
+copy before writing a durable journal. Reported failures attempt rollback;
+an unfinished rollback or interrupted prepared transaction is retried on load.
 """
 import json
 import logging
@@ -34,6 +38,7 @@ import threading
 import copy
 import os
 import tempfile
+import stat
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -76,6 +81,10 @@ LAST_RUN_PATH = STORAGE_DIR / "last_run.json"
 MAX_HISTORY = 500
 
 
+class PersistenceError(RuntimeError):
+    """Raised when durable JSON state cannot be saved safely."""
+
+
 class SetEncoder(JSONEncoder):
     """Custom JSON encoder that converts sets to lists."""
     def default(self, obj):
@@ -103,13 +112,26 @@ def _fresh() -> dict:
 
 def _quarantine_corrupt_file(path: Path, section: str, error: Exception) -> None:
     """Move a malformed JSON blob aside so startup can continue."""
+    quarantine_path = None
+    moved = False
     try:
-        quarantine_path = path.with_suffix(path.suffix + ".corrupt")
-        if quarantine_path.exists():
-            quarantine_path.unlink()
+        fd, quarantine_name = tempfile.mkstemp(
+            prefix=f"{path.name}.", suffix=".corrupt", dir=path.parent
+        )
+        os.close(fd)
+        quarantine_path = Path(quarantine_name)
         path.replace(quarantine_path)
-        logger.warning("Quarantined corrupted memory section %s at %s: %s", section, quarantine_path, error)
+        moved = True
+        logger.warning(
+            "Preserved corrupted memory section %s at %s; it will not be resumed automatically: %s",
+            section, quarantine_path, error,
+        )
     except Exception as quarantine_error:
+        if quarantine_path is not None and not moved:
+            try:
+                quarantine_path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Could not remove incomplete quarantine file %s", quarantine_path)
         logger.warning("Unable to quarantine corrupted memory section %s at %s: %s", section, path, quarantine_error)
 
 
@@ -203,14 +225,230 @@ def _atomic_write_json(path: Path, value: any, *, compact: bool = False) -> None
         raise
 
 
+def _transaction_journal_path() -> Path:
+    return STORAGE_DIR / ".memory-transaction.json"
+
+
+def _fsync_directory(path: Path) -> None:
+    if os.name == "posix":
+        directory_fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+
+def _write_temp_bytes(path: Path, contents: bytes, *, mode: int | None = None) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.txn-", suffix=".tmp", dir=path.parent
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if mode is not None and os.name == "posix":
+                os.fchmod(stream.fileno(), mode)
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return temp_path
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def _stage_json(path: Path, value: any) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.txn-", suffix=".tmp", dir=path.parent
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2, cls=SetEncoder)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return temp_path
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def _transaction_targets() -> set[Path]:
+    return {
+        path.resolve()
+        for path in (
+            *MEMORY_FILES.values(),
+            *(SHARED_MEMORY_DIR / filename for filename in SHARED_MEMORY_FILES.values()),
+            STORAGE_FILE,
+        )
+    }
+
+
+def _validate_transaction_entry(entry: dict) -> tuple[Path, Path | None, Path | None]:
+    target = Path(entry["target"])
+    new_temp = Path(entry["new_temp"])
+    backup_value = entry.get("backup_temp")
+    backup = Path(backup_value) if backup_value else None
+    if target.resolve() not in _transaction_targets():
+        raise PersistenceError(f"Invalid target in memory transaction: {target}")
+    expected_prefix = f".{target.name}.txn-"
+    for temp_path in (new_temp, backup):
+        if temp_path is not None and (
+            temp_path.parent.resolve() != target.parent.resolve()
+            or not temp_path.name.startswith(expected_prefix)
+            or not temp_path.name.endswith(".tmp")
+        ):
+            raise PersistenceError(f"Invalid staging file in memory transaction: {temp_path}")
+    return target, new_temp, backup
+
+
+def _remove_transaction_journal(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    _fsync_directory(path.parent)
+
+
+def _recover_pending_transaction() -> None:
+    journal_path = _transaction_journal_path()
+    if not journal_path.exists():
+        return
+    try:
+        with journal_path.open(encoding="utf-8") as stream:
+            journal = json.load(stream)
+        if journal.get("version") != 1 or journal.get("state") not in {
+            "prepared", "rollback", "committed"
+        }:
+            raise PersistenceError("Unsupported memory transaction journal")
+        entries = journal.get("entries")
+        if not isinstance(entries, list) or not entries:
+            raise PersistenceError("Invalid memory transaction journal entries")
+        validated = [_validate_transaction_entry(entry) for entry in entries]
+
+        if journal["state"] != "committed":
+            for entry, (target, _new_temp, backup) in zip(entries, validated):
+                if entry.get("existed"):
+                    if backup is None or not backup.exists():
+                        raise PersistenceError(
+                            f"Missing rollback data for memory file: {target}"
+                        )
+                    _atomic_write_bytes(
+                        target, backup.read_bytes(), int(entry["mode"])
+                    )
+                else:
+                    target.unlink(missing_ok=True)
+                    _fsync_directory(target.parent)
+
+        _remove_transaction_journal(journal_path)
+        global _cache_state
+        _cache_state = {"data": None, "mtime": None}
+        _cleanup_transaction_files(validated)
+    except PersistenceError:
+        raise
+    except Exception as exc:
+        raise PersistenceError(
+            f"Could not recover interrupted memory transaction: {exc}"
+        ) from exc
+
+
+def _cleanup_orphaned_transaction_temps() -> None:
+    targets = _transaction_targets()
+    for target in targets:
+        try:
+            for path in target.parent.glob(f".{target.name}.txn-*.tmp"):
+                path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove orphaned memory transaction files beside %s", target)
+
+
+def _cleanup_transaction_files(
+    entries: list[tuple[Path, Path | None, Path | None]],
+) -> None:
+    for _target, new_temp, backup in entries:
+        for temp_path in (new_temp, backup):
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove memory transaction temp file %s", temp_path)
+
+
+def _atomic_write_bytes(path: Path, contents: bytes, mode: int | None = None) -> None:
+    temp_path = _write_temp_bytes(path, contents, mode=mode)
+    try:
+        os.replace(temp_path, path)
+        _fsync_directory(path.parent)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def _transactional_write_json(writes: list[tuple[Path, any]]) -> None:
+    _cleanup_orphaned_transaction_temps()
+    journal_path = _transaction_journal_path()
+    journal = {"version": 1, "state": "prepared", "entries": []}
+    try:
+        for target, value in writes:
+            new_temp = _stage_json(target, value)
+            existed = target.exists()
+            entry = {
+                "target": str(target.resolve()),
+                "new_temp": str(new_temp.resolve()),
+                "backup_temp": None,
+                "existed": existed,
+                "mode": stat.S_IMODE(target.stat().st_mode) if existed else 0o600,
+            }
+            journal["entries"].append(entry)
+            if existed:
+                backup = _write_temp_bytes(
+                    target,
+                    target.read_bytes(),
+                )
+                entry["backup_temp"] = str(backup.resolve())
+        for target, *_ in writes:
+            _fsync_directory(target.parent)
+        _atomic_write_json(journal_path, journal, compact=True)
+
+        for entry in journal["entries"]:
+            target, new_temp, _backup = _validate_transaction_entry(entry)
+            os.replace(new_temp, target)
+            _fsync_directory(target.parent)
+
+        journal["state"] = "committed"
+        _atomic_write_json(journal_path, journal, compact=True)
+        _remove_transaction_journal(journal_path)
+        _cleanup_transaction_files([
+            _validate_transaction_entry(entry) for entry in journal["entries"]
+        ])
+    except Exception as exc:
+        if journal_path.exists():
+            try:
+                journal["state"] = "rollback"
+                _atomic_write_json(journal_path, journal, compact=True)
+                _recover_pending_transaction()
+            except Exception as rollback_error:
+                logger.exception("Memory transaction rollback needs recovery on next load")
+                raise PersistenceError(
+                    f"Memory save failed and rollback could not finish: {rollback_error}"
+                ) from exc
+        else:
+            for entry in journal["entries"]:
+                for temp_key in ("new_temp", "backup_temp"):
+                    temp_value = entry.get(temp_key)
+                    if temp_value:
+                        try:
+                            Path(temp_value).unlink(missing_ok=True)
+                        except OSError:
+                            logger.warning(
+                                "Could not remove staged memory file %s", temp_value
+                            )
+        raise
+
+
 def _save_section(section: str, value: any) -> None:
     path = MEMORY_FILES.get(section)
     if not path:
         return
-    try:
-        _atomic_write_json(path, value)
-    except Exception as e:
-        logger.error("Section save %s: %s", section, e)
+    _atomic_write_json(path, value)
 
 
 _cache_state: dict = {"data": None, "mtime": None}
@@ -313,6 +551,7 @@ def _cache_fingerprint(mtime: tuple[float, float] | None) -> tuple | None:
 def _load() -> dict:
     global _cache_state
     with _lock():
+        _recover_pending_transaction()
         mtime = _newest_mtime()
         fingerprint = _cache_fingerprint(mtime)
         if (
@@ -348,11 +587,13 @@ def _save(
     *,
     sections: tuple[str, ...] | None = None,
     write_legacy: bool = True,
-) -> None:
+) -> bool:
     global _cache_state
     with _lock():
         try:
+            _recover_pending_transaction()
             local_snapshot = copy.deepcopy(data)
+            writes = []
             section_names = sections or (
                 "episodic", "semantic", "insights", "post_mortem", "kv",
                 "history", "checkpoints", "consolidation",
@@ -371,35 +612,44 @@ def _save(
                     key, value, shared_node_ids=shared_node_ids
                 )
                 local_snapshot[key] = local_value
-                _save_section(key, local_value)
+                path = MEMORY_FILES.get(key)
+                if path is not None:
+                    writes.append((path, local_value))
                 if key in SHARED_MEMORY_FILES:
-                    _atomic_write_json(
-                        SHARED_MEMORY_DIR / SHARED_MEMORY_FILES[key], shared_value
-                    )
+                    writes.append((
+                        SHARED_MEMORY_DIR / SHARED_MEMORY_FILES[key],
+                        shared_value,
+                    ))
             if write_legacy:
                 for key in local_snapshot:
                     local_snapshot[key] = _partition_section(
                         key, data.get(key, _fresh().get(key)),
                         shared_node_ids=shared_node_ids,
                     )[0]
-                _atomic_write_json(STORAGE_FILE, local_snapshot)
+                writes.append((STORAGE_FILE, local_snapshot))
+            if writes:
+                _transactional_write_json(writes)
             _cache_state = {
                 "data": copy.deepcopy(data),
                 "mtime": _cache_fingerprint(_newest_mtime()),
             }
+            return True
         except Exception as e:
-            logger.error("Storage save: %s", e)
+            logger.error("Storage save failed: %s", e)
             # A failed save may have left disk and cache disagreeing about
             # what's true — force the next _load() to re-read from disk
             # rather than serve a cache that might now be wrong.
             _cache_state = {"data": None, "mtime": None}
+            raise PersistenceError(f"Could not durably save memory state: {e}") from e
 
 
-def save_last_run(snapshot: dict) -> None:
+def save_last_run(snapshot: dict) -> bool:
     try:
         _atomic_write_json(LAST_RUN_PATH, snapshot, compact=True)
+        return True
     except Exception as e:
-        logger.error("Save last run: %s", e)
+        logger.error("Save last run failed: %s", e)
+        raise PersistenceError(f"Could not save task snapshot: {e}") from e
 
 
 def load_last_run() -> dict | None:
@@ -408,17 +658,23 @@ def load_last_run() -> dict | None:
     try:
         with open(LAST_RUN_PATH) as f:
             return json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        logger.error("Load last run found corrupted JSON: %s", e)
+        if LAST_RUN_PATH.exists():
+            _quarantine_corrupt_file(LAST_RUN_PATH, "last run", e)
     except Exception as e:
         logger.error("Load last run: %s", e)
     return None
 
 
-def clear_last_run() -> None:
+def clear_last_run() -> bool:
     try:
         if LAST_RUN_PATH.exists():
             LAST_RUN_PATH.unlink()
+        return True
     except Exception as e:
-        logger.error("Clear last run: %s", e)
+        logger.error("Clear last run failed: %s", e)
+        raise PersistenceError(f"Could not clear task snapshot: {e}") from e
 
 
 def load_history() -> list:
@@ -426,18 +682,18 @@ def load_history() -> list:
     return data.get("history", [])
 
 
-def save_history(history: list) -> None:
+def save_history(history: list) -> bool:
     with _lock():
         data = _load()
         data["history"] = history[-MAX_HISTORY:]
-        _save(data, sections=("history",), write_legacy=False)
+        return _save(data, sections=("history",), write_legacy=False)
 
 
-def clear_history() -> None:
+def clear_history() -> bool:
     with _lock():
         data = _load()
         data["history"] = []
-        _save(data)
+        return _save(data, sections=("history",), write_legacy=False)
 
 
 def get_storage_summary() -> dict:

@@ -12,7 +12,6 @@ from agent.config import (
     MAX_RUNTIME_SECONDS,
     MAX_TOKENS_PER_RUN,
 )
-from session.memory import save_history
 from session.events import tool_call_fingerprint
 from agent.penzermodule import context, execution
 
@@ -28,7 +27,6 @@ def check_stop_conditions(agent: Any, iteration: int) -> str | None:
         reason = f"time budget exceeded ({MAX_RUNTIME_SECONDS}s)"
         agent._record_step("give_up", f"Stopping: {reason}.", reason="stop_condition", stop_reason=reason)
         agent._persist_all()
-        save_history(agent.history)
         return f"Stopped: {reason}. Use resume to continue."
 
     if iteration >= agent._max_iter:
@@ -72,7 +70,6 @@ def check_stop_conditions(agent: Any, iteration: int) -> str | None:
 
     if agent._shutdown:
         agent._persist_all()
-        save_history(agent.history)
         return "Interrupted"
 
     try:
@@ -83,7 +80,6 @@ def check_stop_conditions(agent: Any, iteration: int) -> str | None:
             reason="out_of_memory", stop_reason="out of memory",
         )
         agent._persist_all()
-        save_history(agent.history)
         return "Out of memory — stopping run"
     except Exception as exc:
         logger.error("Resource monitor crashed: %s", exc, exc_info=True)
@@ -93,11 +89,9 @@ def check_stop_conditions(agent: Any, iteration: int) -> str | None:
             stop_reason="resource monitor unavailable",
         )
         agent._persist_all()
-        save_history(agent.history)
         return f"Internal error: resource monitor unavailable ({type(exc).__name__})"
     if not ok:
         agent._persist_all()
-        save_history(agent.history)
         return f"Resource limit: {message}"
 
     tokens_used = getattr(agent.llm, "token_estimate", 0) - agent._tokens_before_run

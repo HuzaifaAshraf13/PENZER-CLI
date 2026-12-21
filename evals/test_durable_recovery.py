@@ -13,6 +13,7 @@ from agent.penzermodule.context import ContextState
 from session import events
 from session import memory_storage
 from session.memory import append_observation
+from session.memory_storage import PersistenceError
 
 
 class _FakeLLM:
@@ -279,6 +280,158 @@ class DurableRecoveryTests(unittest.TestCase):
                 "No interrupted task to resume.",
             )
 
+    def test_checkpoint_success_snapshot_failure_never_commits_completion(self):
+        agent = self._agent()
+        agent._goal = "Persist state before completion"
+        agent._done = True
+        agent._is_complex_task = False
+        agent._flush_steps = Mock(return_value=True)
+
+        with (
+            patch.object(agent_module, "save_history", return_value=True),
+            patch.object(agent_module, "add_checkpoint", return_value=True) as add_checkpoint,
+            patch.object(
+                agent_module,
+                "save_last_run",
+                side_effect=[
+                    PersistenceError("snapshot fsync failed"),
+                    True,
+                ],
+            ) as save_snapshot,
+            patch.object(agent_module, "mark_checkpoints_completed") as mark_completed,
+        ):
+            answer = asyncio.run(
+                agent._finalize(agent._goal, "Task work finished")
+            )
+
+        self.assertIn("not recorded as durably completed", answer)
+        self.assertFalse(agent._done)
+        self.assertTrue(agent._failed)
+        self.assertEqual(
+            [call.args[0]["status"] for call in add_checkpoint.call_args_list],
+            ["in_progress", "failed"],
+        )
+        self.assertEqual(save_snapshot.call_args_list[0].args[0]["status"], "in_progress")
+        self.assertEqual(save_snapshot.call_args_list[1].args[0]["status"], "failed")
+        mark_completed.assert_not_called()
+
+    def test_completed_snapshot_with_incomplete_checkpoint_is_recoverable_not_complete(self):
+        agent = self._agent()
+        snapshot = {
+            **self._snapshot(status="completed"),
+            "done": True,
+            "failed": False,
+        }
+        checkpoint = {
+            **self._snapshot(status="in_progress"),
+            "status": "in_progress",
+        }
+
+        with (
+            patch.object(agent_module, "load_last_run", return_value=snapshot),
+            patch.object(agent_module, "load_checkpoints", return_value=[checkpoint]),
+            patch.object(agent_module, "pending_tool_calls", return_value=[]),
+            patch.object(agent_module, "get_observations", return_value=[]),
+        ):
+            latest = agent.get_latest_task_record()
+
+        self.assertEqual(latest["source"], "checkpoint")
+        self.assertEqual(latest["status"], "in_progress")
+        self.assertNotEqual(latest["status"], "completed")
+
+    def test_episodic_memory_failure_does_not_skip_finalization_persistence(self):
+        agent = self._agent()
+        agent._goal = "Preserve task state after episodic failure"
+        agent._done = True
+        agent._trace = [{"tool": "terminal", "success": True}]
+        agent._is_complex_task = False
+        agent._flush_steps = Mock(return_value=True)
+
+        with (
+            patch.object(
+                agent_module,
+                "remember_episodic",
+                side_effect=PersistenceError("episodic write failed"),
+            ),
+            patch.object(agent_module, "save_history", return_value=True) as save_history,
+            patch.object(agent_module, "add_checkpoint", return_value=True) as add_checkpoint,
+            patch.object(agent_module, "save_last_run", return_value=True) as save_snapshot,
+            patch.object(agent_module, "mark_checkpoints_completed") as mark_completed,
+        ):
+            answer = asyncio.run(
+                agent._finalize(agent._goal, "The tool action completed")
+            )
+
+        self.assertIn("not recorded as durably completed", answer)
+        self.assertGreaterEqual(save_history.call_count, 2)
+        self.assertGreaterEqual(save_snapshot.call_count, 2)
+        self.assertEqual(add_checkpoint.call_args_list[-1].args[0]["status"], "failed")
+        self.assertTrue(agent._failed)
+        mark_completed.assert_not_called()
+
+    def test_clear_session_restores_history_if_snapshot_clear_fails(self):
+        agent = self._agent()
+        agent.history = [{"role": "user", "content": "recoverable task"}]
+        agent._goal = "recoverable task"
+        original_history = list(agent.history)
+
+        with (
+            patch.object(agent_module, "clear_history", return_value=True) as clear_history,
+            patch.object(
+                agent_module,
+                "clear_last_run",
+                side_effect=PersistenceError("snapshot unlink failed"),
+            ) as clear_snapshot,
+            patch.object(agent_module, "save_history", return_value=True) as restore_history,
+        ):
+            with self.assertRaisesRegex(PersistenceError, "not cleared completely"):
+                agent.clear_session()
+
+        clear_history.assert_called_once_with()
+        clear_snapshot.assert_called_once_with()
+        restore_history.assert_called_once_with(original_history)
+        self.assertEqual(agent.history, original_history)
+        self.assertEqual(agent._goal, "recoverable task")
+
+    def test_conversational_history_failure_is_reported(self):
+        agent = self._agent()
+        with patch.object(
+            agent_module,
+            "save_history",
+            side_effect=PersistenceError("history write failed"),
+        ):
+            answer = agent._record_conversational_turn("hello", "Hi!")
+
+        self.assertIn("could not be saved to history", answer)
+        self.assertFalse(agent._done)
+        self.assertTrue(agent._failed)
+
+    def test_successful_finalization_marks_checkpoint_only_after_snapshot(self):
+        agent = self._agent()
+        agent._goal = "Finalize durably"
+        agent._done = True
+        agent._is_complex_task = False
+        agent._flush_steps = Mock(return_value=True)
+        operations = []
+
+        with (
+            patch.object(agent_module, "save_history", side_effect=lambda _history: operations.append("history") or True),
+            patch.object(agent_module, "add_checkpoint", side_effect=lambda checkpoint: operations.append(f"checkpoint:{checkpoint['status']}") or True),
+            patch.object(agent_module, "save_last_run", side_effect=lambda snapshot: operations.append(f"snapshot:{snapshot['status']}") or True),
+            patch.object(agent_module, "mark_checkpoints_completed", side_effect=lambda *_args, **_kwargs: operations.append("mark_completed") or True),
+            patch.object(agent_module, "clear_last_run", side_effect=lambda: operations.append("clear_snapshot") or True),
+        ):
+            answer = asyncio.run(agent._finalize(agent._goal, "Done"))
+
+        self.assertEqual(answer, "Done")
+        self.assertTrue(agent._done)
+        self.assertEqual(operations[-4:], [
+            "snapshot:in_progress",
+            "snapshot:completed",
+            "mark_completed",
+            "clear_snapshot",
+        ])
+
     def test_explicit_resume_retries_failed_task_without_losing_failure_history(self):
         agent = self._agent()
         snapshot = self._snapshot(status="failed")
@@ -317,8 +470,8 @@ class DurableRecoveryTests(unittest.TestCase):
             agent._persist_all()
 
         save_history.assert_called_once_with(agent.history)
-        self.assertEqual(add_checkpoint.call_args.args[0]["status"], "completed")
-        self.assertEqual(save_last_run.call_args.args[0]["status"], "completed")
+        self.assertEqual(add_checkpoint.call_args.args[0]["status"], "in_progress")
+        self.assertEqual(save_last_run.call_args.args[0]["status"], "in_progress")
         self.assertIn("history_reference", add_checkpoint.call_args.args[0])
 
     def test_event_journal_distinguishes_completed_and_uncertain_calls(self):

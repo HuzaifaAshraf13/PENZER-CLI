@@ -62,6 +62,7 @@ from .memory_storage import (  # noqa: F401  (re-exported for callers)
     save_history,
     clear_history,
     get_storage_summary,
+    PersistenceError,
 )
 from .memory_core import (  # noqa: F401  (re-exported for callers)
     MAX_EPISODIC,
@@ -293,13 +294,31 @@ def append_observation(
     with _lock():
         path = _storage.MEMORY_DIR / "observations.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as stream:
-            if os.name == "posix":
-                os.fchmod(stream.fileno(), 0o600)
-            stream.write(json.dumps(record, cls=_storage.SetEncoder, ensure_ascii=False))
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
+        try:
+            with path.open("a", encoding="utf-8") as stream:
+                if os.name == "posix":
+                    os.fchmod(stream.fileno(), 0o600)
+                stream.seek(0, os.SEEK_END)
+                start = stream.tell()
+                try:
+                    stream.write(json.dumps(record, cls=_storage.SetEncoder, ensure_ascii=False))
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                except Exception:
+                    try:
+                        stream.seek(start)
+                        stream.truncate()
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    except Exception:
+                        logger.exception("Could not remove partial observation after append failure")
+                    raise
+        except Exception as exc:
+            logger.error("Append observation failed: %s", exc)
+            raise _storage.PersistenceError(
+                f"Could not durably append tool observation: {exc}"
+            ) from exc
     return record
 
 
@@ -338,7 +357,7 @@ def get_observations(run_id: str | None = None, limit: int = 25) -> list[dict]:
 
 
 # -- Checkpoints -----------------------------------------------------------
-def add_checkpoint(checkpoint: dict) -> None:
+def add_checkpoint(checkpoint: dict) -> bool:
     with _lock():
         data = _load()
         checkpoint = dict(checkpoint)
@@ -347,7 +366,7 @@ def add_checkpoint(checkpoint: dict) -> None:
         data["checkpoints"].append(checkpoint)
         if len(data["checkpoints"]) > MAX_CHECKPOINTS:
             data["checkpoints"] = data["checkpoints"][-MAX_CHECKPOINTS:]
-        _save(data, sections=("checkpoints",), write_legacy=False)
+        return _save(data, sections=("checkpoints",), write_legacy=False)
 
 
 def load_checkpoints(run_id: str | None = None) -> list[dict]:
@@ -359,7 +378,7 @@ def load_checkpoints(run_id: str | None = None) -> list[dict]:
     return list(checkpoints)
 
 
-def mark_checkpoints_completed(run_id: str, status: str = "completed") -> None:
+def mark_checkpoints_completed(run_id: str, status: str = "completed") -> bool:
     with _lock():
         data = _load()
         changed = False
@@ -368,7 +387,8 @@ def mark_checkpoints_completed(run_id: str, status: str = "completed") -> None:
                 checkpoint["status"] = status
                 changed = True
         if changed:
-            _save(data, sections=("checkpoints",), write_legacy=False)
+            return _save(data, sections=("checkpoints",), write_legacy=False)
+        return True
 
 
 # -- Step Log (structured, retrievable "what is the agent doing") -----------
@@ -393,11 +413,11 @@ def _next_step_id(steps: list[dict]) -> int:
     return max_id + 1
 
 
-def append_steps(run_id: str, new_steps: list[dict]) -> None:
+def append_steps(run_id: str, new_steps: list[dict]) -> bool:
     """Append a batch of steps for one run in a single load/save cycle."""
     with _lock():
         if not new_steps:
-            return
+            return True
         data = _load()
         next_id = _next_step_id(data["steps"])
         for i, s in enumerate(new_steps):
@@ -408,7 +428,7 @@ def append_steps(run_id: str, new_steps: list[dict]) -> None:
             data["steps"].append(entry)
         if len(data["steps"]) > MAX_STEPS:
             data["steps"] = data["steps"][-MAX_STEPS:]
-        _save(data, sections=("steps",), write_legacy=False)
+        return _save(data, sections=("steps",), write_legacy=False)
 
 
 def get_steps(run_id: str | None = None, n: int = 100) -> list[dict]:

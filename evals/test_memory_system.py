@@ -1,7 +1,10 @@
 import os
+import errno
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from session import memory_storage
 from session.memory import (
@@ -267,6 +270,146 @@ class MemorySystemTests(unittest.TestCase):
             )
         finally:
             reset_memory_scope(token)
+
+    def test_persistence_errors_surface_for_permission_and_disk_full(self):
+        with patch.object(
+            memory_storage,
+            "_atomic_write_json",
+            side_effect=PermissionError("read-only"),
+        ):
+            with self.assertRaises(memory_storage.PersistenceError):
+                memory_storage.save_last_run({"goal": "recover me"})
+
+        with patch.object(
+            memory_storage,
+            "_atomic_write_json",
+            side_effect=OSError(errno.ENOSPC, "disk full"),
+        ):
+            with self.assertRaises(memory_storage.PersistenceError):
+                memory_storage.save_history([{"role": "user", "content": "task"}])
+
+    def test_interrupted_atomic_snapshot_write_preserves_previous_snapshot(self):
+        path = memory_storage.LAST_RUN_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"goal": "old"}), encoding="utf-8")
+        previous = path.read_text(encoding="utf-8")
+
+        with patch.object(
+            memory_storage.os,
+            "replace",
+            side_effect=InterruptedError("interrupted"),
+        ):
+            with self.assertRaises(memory_storage.PersistenceError):
+                memory_storage.save_last_run({"goal": "new"})
+
+        self.assertEqual(path.read_text(encoding="utf-8"), previous)
+        self.assertEqual(list(path.parent.glob(".last_run.json.*.tmp")), [])
+
+    def test_multi_file_save_rolls_back_after_a_reported_replace_failure(self):
+        history_path = memory_storage.MEMORY_FILES["history"]
+        checkpoints_path = memory_storage.MEMORY_FILES["checkpoints"]
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        history_path.write_text('[{"role":"user","content":"old"}]', encoding="utf-8")
+        checkpoints_path.write_text('[{"goal":"old"}]', encoding="utf-8")
+        previous = {
+            history_path: history_path.read_text(encoding="utf-8"),
+            checkpoints_path: checkpoints_path.read_text(encoding="utf-8"),
+        }
+        data = memory_storage._fresh()
+        data["history"] = [{"role": "user", "content": "new"}]
+        data["checkpoints"] = [{"goal": "new"}]
+        real_replace = memory_storage.os.replace
+        fail_once = True
+
+        def fail_checkpoint_once(source, destination):
+            nonlocal fail_once
+            if Path(destination) == checkpoints_path and fail_once:
+                fail_once = False
+                raise OSError("injected replace failure")
+            return real_replace(source, destination)
+
+        with patch.object(memory_storage.os, "replace", side_effect=fail_checkpoint_once):
+            with self.assertRaises(memory_storage.PersistenceError):
+                memory_storage._save(
+                    data, sections=("history", "checkpoints"), write_legacy=False
+                )
+
+        self.assertEqual(
+            {path: path.read_text(encoding="utf-8") for path in previous},
+            previous,
+        )
+        self.assertFalse(memory_storage._transaction_journal_path().exists())
+        self.assertEqual(list(history_path.parent.glob(".*.txn-*.tmp")), [])
+
+    def test_interrupted_multi_file_save_rolls_back_on_next_load(self):
+        history_path = memory_storage.MEMORY_FILES["history"]
+        checkpoints_path = memory_storage.MEMORY_FILES["checkpoints"]
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        history_path.write_text('[{"role":"user","content":"old"}]', encoding="utf-8")
+        checkpoints_path.write_text('[{"goal":"old"}]', encoding="utf-8")
+        previous = {
+            history_path: history_path.read_text(encoding="utf-8"),
+            checkpoints_path: checkpoints_path.read_text(encoding="utf-8"),
+        }
+        data = memory_storage._fresh()
+        data["history"] = [{"role": "user", "content": "new"}]
+        data["checkpoints"] = [{"goal": "new"}]
+        real_replace = memory_storage.os.replace
+
+        def interrupt_at_checkpoint(source, destination):
+            if Path(destination) == checkpoints_path:
+                raise SystemExit("simulated process interruption")
+            return real_replace(source, destination)
+
+        with patch.object(memory_storage.os, "replace", side_effect=interrupt_at_checkpoint):
+            with self.assertRaises(SystemExit):
+                memory_storage._save(
+                    data, sections=("history", "checkpoints"), write_legacy=False
+                )
+
+        self.assertTrue(memory_storage._transaction_journal_path().exists())
+        memory_storage._load()
+        self.assertEqual(
+            {path: path.read_text(encoding="utf-8") for path in previous},
+            previous,
+        )
+        self.assertFalse(memory_storage._transaction_journal_path().exists())
+        self.assertEqual(list(history_path.parent.glob(".*.txn-*.tmp")), [])
+
+    def test_each_corrupt_snapshot_is_preserved_in_unique_quarantine(self):
+        path = memory_storage.LAST_RUN_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        corrupted_contents = ("{invalid one", "{invalid two")
+
+        for contents in corrupted_contents:
+            path.write_text(contents, encoding="utf-8")
+            self.assertIsNone(memory_storage.load_last_run())
+
+        quarantines = list(path.parent.glob("last_run.json.*.corrupt"))
+        self.assertEqual(len(quarantines), 2)
+        self.assertEqual(
+            {quarantine.read_text(encoding="utf-8") for quarantine in quarantines},
+            set(corrupted_contents),
+        )
+
+    def test_failed_observation_append_reports_error_and_removes_partial_data(self):
+        observation_path = memory_storage.MEMORY_DIR / "observations.jsonl"
+        observation_path.parent.mkdir(parents=True, exist_ok=True)
+        observation_path.write_text("", encoding="utf-8")
+        with patch.object(
+            memory_storage.os,
+            "fsync",
+            side_effect=OSError(errno.ENOSPC, "disk full"),
+        ):
+            with self.assertRaises(memory_storage.PersistenceError):
+                append_observation(
+                    run_id="failed-append",
+                    execution_id="failed-append:tool-1",
+                    tool_name="terminal",
+                    status="ok",
+                    result="output",
+                )
+        self.assertEqual(observation_path.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":
