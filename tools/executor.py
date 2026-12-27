@@ -759,6 +759,7 @@ def execute(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             cwd=cwd,
             preexec_fn=_set_limits,
             start_new_session=True,
