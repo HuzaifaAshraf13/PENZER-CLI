@@ -365,6 +365,10 @@ def build_help_text() -> str:
         "• [dark_red]update[/dark_red]    Check for updates",
         "• [dark_red]state[/dark_red]     Show current execution state",
         "• [dark_red]plan[/dark_red]      Show the current execution plan",
+        "• [dark_red]tasks[/dark_red]     Show durable task records",
+        "• [dark_red]pause[/dark_red]     Pause the active task",
+        "• [dark_red]cancel[/dark_red]    Cancel the active task",
+        "• [dark_red]queue[/dark_red]     Show or queue a message",
         "• [dark_red]memory[/dark_red]    Show saved facts and memory state",
         "• [dark_red]checkpoints[/dark_red] Show saved checkpoints",
         "• [dark_red]context[/dark_red]     Show context budget and retrieval diagnostics",
@@ -373,6 +377,13 @@ def build_help_text() -> str:
         "• [dark_red]resume[/dark_red]    Resume last interrupted task",
         "• [dark_red]profile[/dark_red]   Show or switch the current CLI profile",
         "• [dark_red]benchmark[/dark_red]  Show a lightweight quality summary",
+        "• [dark_red]workflow[/dark_red]  List or run reusable workflows",
+        "• [dark_red]export[/dark_red]    Export the session to JSON or Markdown",
+        "• [dark_red]attach[/dark_red]    Attach a local file to the session",
+        "• [dark_red]logs[/dark_red]      Browse durable execution events",
+        "• [dark_red]plugin[/dark_red]    Scaffold a plugin SDK module",
+        "• [dark_red]capabilities[/dark_red] Inspect optional capability lifecycle",
+        "• [dark_red]knowledge[/dark_red]  List knowledge sources and retrieval audits",
         "• [dark_red]dashboard[/dark_red] Show a runtime overview of memory, plugins, and health",
         "• [dark_red]exit[/dark_red]      Leave Penzer",
     ])
@@ -664,6 +675,19 @@ def run_doctor() -> dict:
         tools_ok = False
         tools_message = f"direct tools unavailable: {exc}"
 
+    roadmap_ok = True
+    roadmap_message = "durable task, workflow, export and catalog subsystems available"
+    try:
+        from session.task_store import list_tasks
+        from agent.workflows import list_workflows
+        from session.export import list_attachments
+        list_tasks()
+        list_workflows()
+        list_attachments()
+    except Exception as exc:
+        roadmap_ok = False
+        roadmap_message = f"roadmap runtime unavailable: {exc}"
+
     checks = {
         "config": {
             "ok": not config_errors,
@@ -672,6 +696,7 @@ def run_doctor() -> dict:
         "memory": {"ok": memory_ok, "message": memory_message},
         "plugins": {"ok": plugin_ok, "message": plugin_message},
         "tools": {"ok": tools_ok, "message": tools_message},
+        "runtime_features": {"ok": roadmap_ok, "message": roadmap_message},
     }
     ok = all(check["ok"] for check in checks.values())
     return {
@@ -713,6 +738,18 @@ _current_task: "asyncio.Task | None" = None
 
 def _sigint_handler(signum, frame):
     killed = kill_all_running()
+    try:
+        from agent.agent import request_all_agents_shutdown
+        request_all_agents_shutdown()
+    except Exception:
+        logger.exception("SIGINT: could not request agent shutdown")
+    try:
+        from tools.terminal.interactive_session import close_all
+        closed_interactive = close_all()
+        if closed_interactive:
+            logger.info("SIGINT: closed %d interactive session(s)", closed_interactive)
+    except Exception:
+        logger.exception("SIGINT: could not close interactive sessions")
     if killed:
         logger.info("SIGINT: killed %d running process(es)", killed)
     if _current_task is not None and not _current_task.done():
@@ -937,6 +974,161 @@ async def main(task: str | None = None, json_mode: bool = False):
                 jobs = result.get("data", {}).get("jobs", [])
                 console.print(InteractiveTerminal.format_jobs(jobs))
                 continue
+            if user_input.lower() == "tasks":
+                from session.task_store import list_tasks
+                tasks = list_tasks()
+                if not tasks:
+                    console.print("[dim]No durable tasks yet.[/dim]")
+                else:
+                    for task in tasks[:20]:
+                        console.print(
+                            f"- {task['task_id']} [{task['status']}] "
+                            f"{task['original_request']}"
+                        )
+                continue
+            if user_input.lower() == "pause":
+                task = agent.pause_active_task()
+                console.print(
+                    "[yellow]Task paused and checkpointed.[/yellow]"
+                    if task else "[dim]No active task to pause.[/dim]"
+                )
+                continue
+            if user_input.lower().startswith("cancel"):
+                task = agent.cancel_active_task()
+                console.print(
+                    "[yellow]Task cancelled.[/yellow]"
+                    if task else "[dim]No active task to cancel.[/dim]"
+                )
+                continue
+            if user_input.lower().startswith("queue"):
+                parts = user_input.split(maxsplit=1)
+                if len(parts) == 1:
+                    task = getattr(agent, "_active_task", None)
+                    queue = task.get("message_queue", []) if task else []
+                    waiting = [item for item in queue if item.get("status") == "queued"]
+                    console.print(
+                        "\n".join(f"- {item['id']}: {item['message']}" for item in waiting)
+                        if waiting else "[dim]Queue is empty.[/dim]"
+                    )
+                else:
+                    queued = agent.queue_user_message(parts[1])
+                    console.print(f"[dim]Queued message {queued['id']}.[/dim]")
+                continue
+            if user_input.lower().startswith("workflow"):
+                parts = user_input.split(maxsplit=2)
+                from agent.workflows import list_workflows
+                if len(parts) == 1:
+                    for workflow in list_workflows():
+                        console.print(
+                            f"- {workflow['workflow_id']} v{workflow.get('workflow_version', '1')}: "
+                            f"{workflow.get('description', '')}"
+                        )
+                elif parts[1].lower() == "run" and len(parts) == 3:
+                    run_parts = parts[2].split(maxsplit=1)
+                    workflow_id = run_parts[0]
+                    goal = run_parts[1] if len(run_parts) == 2 else f"Execute {workflow_id} workflow"
+                    try:
+                        task = agent.start_workflow(goal, workflow_id)
+                        console.print(
+                            f"[green]Started workflow[/green] {task['task_id']} "
+                            f"with {len(task['objectives'])} objectives."
+                        )
+                        response = await agent.run(goal)
+                        console.print(Markdown(clean_response(response or "Workflow completed.")))
+                    except Exception as exc:
+                        console.print(f"[red]Workflow execution failed:[/red] {exc}")
+                else:
+                    console.print("[yellow]Usage: /workflow | /workflow run <workflow-id>[/yellow]")
+                continue
+            if user_input.lower().startswith("export"):
+                parts = user_input.split(maxsplit=2)
+                from session.export import export_session
+                destination = parts[1] if len(parts) >= 2 else ".penzer/session-export.json"
+                export_format = "markdown" if destination.lower().endswith(".md") else "json"
+                if len(parts) == 3:
+                    export_format = "markdown" if parts[2].lower() == "markdown" else "json"
+                result = export_session(destination, run_id=getattr(agent, "_run_id", None), format=export_format)
+                console.print(f"[green]Exported session[/green] to {result['path']}")
+                continue
+            if user_input.lower().startswith("attach"):
+                parts = user_input.split(maxsplit=1)
+                if len(parts) != 2:
+                    console.print("[yellow]Usage: /attach <path>[/yellow]")
+                    continue
+                from session.export import attach_file
+                try:
+                    attachment = attach_file(parts[1])
+                    console.print(f"[green]Attached[/green] {attachment['name']} ({attachment['size']} bytes)")
+                except Exception as exc:
+                    console.print(f"[red]Attachment failed:[/red] {exc}")
+                continue
+            if user_input.lower().startswith("logs"):
+                parts = user_input.split()
+                limit = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 100
+                from session.export import browse_logs
+                events = browse_logs(getattr(agent, "_run_id", None), limit=limit)
+                if not events:
+                    console.print("[dim]No execution logs found.[/dim]")
+                else:
+                    for event in events[-limit:]:
+                        console.print(
+                            f"[dim]{event.get('timestamp','')}[/dim] "
+                            f"{event.get('event_type','event')}"
+                        )
+                continue
+            if user_input.lower().startswith("plugin"):
+                parts = user_input.split(maxsplit=2)
+                if len(parts) < 2:
+                    console.print("[yellow]Usage: /plugin scaffold <name> [description][/yellow]")
+                    continue
+                if parts[1].lower() != "scaffold" or len(parts) < 3:
+                    console.print("[yellow]Usage: /plugin scaffold <name> [description][/yellow]")
+                    continue
+                from tools.plugins.sdk import scaffold_plugin
+                try:
+                    result = scaffold_plugin(parts[2].split(maxsplit=1)[0], parts[2].split(maxsplit=1)[1] if len(parts[2].split(maxsplit=1)) == 2 else "")
+                    console.print(f"[green]Plugin scaffolded[/green]: {result['module']}")
+                except Exception as exc:
+                    console.print(f"[red]Plugin scaffold failed:[/red] {exc}")
+                continue
+            if user_input.lower().startswith("capabilities"):
+                parts = user_input.split()
+                if len(parts) == 3 and parts[1].lower() in {"start", "stop"}:
+                    try:
+                        if parts[1].lower() == "start":
+                            capability = await agent.start_capability(parts[2])
+                        else:
+                            capability = await agent.stop_capability(parts[2])
+                        console.print(f"- {capability['name']}: {capability['status']}")
+                    except Exception as exc:
+                        console.print(f"[red]Capability lifecycle failed:[/red] {exc}")
+                else:
+                    for capability in agent.list_capabilities():
+                        console.print(f"- {capability['name']}: {capability['status']}")
+                    if not agent.list_capabilities():
+                        console.print("[dim]No optional capabilities registered.[/dim]")
+                continue
+            if user_input.lower() == "knowledge":
+                from agent.knowledge_catalog import list_sources, retrieval_audit
+                sources = list_sources()
+                if sources:
+                    for source in sources:
+                        console.print(
+                            f"- {source['source_id']} v{source['version']} "
+                            f"retrievals={source['retrieval_count']} "
+                            f"hash={source['content_hash'][:12]}"
+                        )
+                else:
+                    console.print("[dim]No knowledge catalog sources registered.[/dim]")
+                audits = retrieval_audit(limit=10)
+                if audits:
+                    console.print("[dim]Recent retrieval audits:[/dim]")
+                    for audit in audits:
+                        console.print(
+                            f"- {audit['timestamp']} {audit['source_id']} "
+                            f"role={audit['role']} selected={audit['selected']}"
+                        )
+                continue
             if user_input.lower() == "resume":
                 record = agent.get_latest_task_record()
                 if not record or record.get("status") == "completed":
@@ -1034,8 +1226,20 @@ async def main(task: str | None = None, json_mode: bool = False):
 
             if user_input.lower() == "benchmark":
                 from session.memory import load_history, load_checkpoints
+                from evals.benchmark_store import list_benchmarks
                 history = load_history()
                 settings = get_profile_settings()
+                records = list_benchmarks(limit=10)
+                benchmark_lines = []
+                if records:
+                    for record in records:
+                        benchmark_lines.append(
+                            f"- {record.get('benchmark_id')} "
+                            f"{record.get('passed', 0)}/{record.get('total', 0)} passed "
+                            f"mode={record.get('mode', 'unknown')}"
+                        )
+                else:
+                    benchmark_lines.append("No benchmark runs recorded.")
                 summary = build_session_summary(
                     history_entries=len(history),
                     memory_entries=len(history),
@@ -1048,6 +1252,8 @@ async def main(task: str | None = None, json_mode: bool = False):
                         summary,
                         f"Approval required: {settings['approval_required']}",
                         "Memory-backed context: enabled",
+                        "",
+                        *benchmark_lines,
                     ]),
                     title="Benchmark Summary",
                     border_style="dark_red",

@@ -169,10 +169,8 @@ cli.py
 - `readme.md` contains a simplified structure that does not match the current
   package layout; for example, it refers to a `tests/` directory that is not
   tracked.
-- `setup.py` declares `python_requires >=3.9`, but `setup.sh` accepts only
-  Python 3.14, and the codebase uses syntax requiring Python 3.10 or later.
-  Confirm the intended supported Python range before changing compatibility or
-  installer behavior.
+- `setup.py` and `setup.sh` require Python 3.10 or later. Older Python
+  runtimes are not supported by the current CLI syntax and type annotations.
 - Configuration is split across `config.py`, `env_config.py`, and
   `agent/config.py`. Check which module owns a setting before adding another
   copy or changing a default.

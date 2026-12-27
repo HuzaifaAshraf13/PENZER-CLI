@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import uuid
+import json
 from pathlib import Path
 
 from tools.sandbox import build_sandbox_command
@@ -16,6 +17,32 @@ _JOB_ROOT = Path(__file__).resolve().parent.parent / "logs" / "jobs"
 _JOB_ROOT.mkdir(parents=True, exist_ok=True)
 _JOB_REGISTRY: dict[str, dict] = {}
 _JOB_LOCK = threading.RLock()
+
+
+def _metadata_path(job_id: str) -> Path:
+    return _JOB_ROOT / f"{job_id}.json"
+
+
+def _save_metadata(record: dict) -> None:
+    try:
+        payload = {key: value for key, value in record.items() if key != "proc"}
+        _metadata_path(str(record["job_id"])).write_text(
+            json.dumps(payload, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _load_metadata(job_id: str) -> dict | None:
+    try:
+        path = _metadata_path(job_id)
+        if not path.exists():
+            return None
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def _read_job_tail(log_path: Path, max_chars: int = 4000) -> str:
@@ -75,6 +102,23 @@ def start_job(payload: str, effective_workdir: str, mode: str, workflow: str, se
         }
         with _JOB_LOCK:
             _JOB_REGISTRY[job_id] = record
+        _save_metadata(record)
+        def _persist_completion() -> None:
+            try:
+                returncode = proc.wait()
+                with _JOB_LOCK:
+                    record["returncode"] = returncode
+                    record["status"] = "success" if returncode == 0 else "failed"
+                    record["killed"] = record.get("killed", False)
+                _save_metadata(record)
+            except Exception:
+                return
+        watcher = threading.Thread(
+            target=_persist_completion,
+            name=f"penzer-job-{job_id}",
+            daemon=True,
+        )
+        watcher.start()
         return success(data={
             "job_id": job_id,
             "pid": proc.pid,
@@ -97,16 +141,22 @@ def check_job(job_id: str) -> dict:
     if record is None:
         log_path = _JOB_ROOT / f"{job_id}.log"
         if log_path.exists():
+            metadata = _load_metadata(job_id) or {}
             return success(data={
                 "job_id": job_id,
-                "status": "finished",
-                "workflow": "unknown",
+                "status": metadata.get("status", "finished"),
+                "workflow": metadata.get("workflow", "unknown"),
                 "log_path": str(log_path),
                 "output_tail": _read_job_tail(log_path),
+                "returncode": metadata.get("returncode"),
+                "session_id": metadata.get("session_id"),
+                "cwd": metadata.get("cwd"),
+                "command": metadata.get("command"),
             })
         return error(f"Unknown job_id: {job_id}")
 
     status = _refresh_status(record)
+    _save_metadata(record)
     log_path = Path(record.get("log_path", _JOB_ROOT / f"{job_id}.log"))
     return success(data={
         "job_id": job_id,
@@ -153,13 +203,18 @@ def list_jobs(status: str | None = None, session_id: str | None = None) -> dict:
         job_id = log_path.stem
         if job_id in known_ids or (status_filter and status_filter != "finished"):
             continue
+        metadata = _load_metadata(job_id) or {}
+        disk_status = metadata.get("status", "finished")
+        if status_filter and disk_status != status_filter:
+            continue
         jobs.append({
             "job_id": job_id,
-            "status": "finished",
-            "workflow": "unknown",
-            "session_id": None,
+            "status": metadata.get("status", "finished"),
+            "workflow": metadata.get("workflow", "unknown"),
+            "session_id": metadata.get("session_id"),
             "log_path": str(log_path),
-            "started_at": log_path.stat().st_mtime,
+            "started_at": metadata.get("started_at", log_path.stat().st_mtime),
+            "returncode": metadata.get("returncode"),
         })
 
     jobs.sort(key=lambda job: job.get("started_at") or 0, reverse=True)
@@ -189,6 +244,7 @@ def kill_job(job_id: str) -> dict:
                 proc.terminate()
         record["status"] = "killed"
         record["killed"] = True
+        _save_metadata(record)
         return success(data={
             "job_id": job_id,
             "killed": True,

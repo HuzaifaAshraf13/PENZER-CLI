@@ -307,6 +307,11 @@ async def trim_history(agent: Any) -> None:
                         ),
                     }],
                     max_tokens=TRIM_SUMMARY_MAX_TOKENS,
+                    # Summarization is mechanical compression, not primary
+                    # reasoning — route it to a cheaper configured tier
+                    # (LLM_MODEL_LOW) if one's set. Falls back to the
+                    # primary model automatically when it isn't.
+                    tier="low",
                 )
                 content = response.get("content")
                 if response.get("error") or not isinstance(content, str) or not content.strip():

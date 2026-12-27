@@ -10,7 +10,7 @@ import shlex
 from tools.executor import approve_background_command, execute, get_change_log
 from tools.standards import success, error, warning
 from config import get_profile_settings
-from . import jobs, session
+from . import interactive_session, jobs, session
 
 
 async def _terminal_impl(
@@ -24,6 +24,9 @@ async def _terminal_impl(
     background: bool = False,
     session_id: str = None,
     workflow: str = "general",
+    interactive: bool = False,
+    idle_wait: float = None,
+    max_wait: float = None,
 ) -> dict:
     """
     Unified execution tool. Use for any terminal, bash, or Python execution.
@@ -37,13 +40,30 @@ async def _terminal_impl(
         workdir: Working directory override
         force: Bypass dangerous command check
         background: Run detached in background, returns pid
-        session_id: Reuse a working directory and context across related calls
+        session_id: Reuse a working directory and context across related calls;
+            also the key for an interactive session (required when interactive=True)
+        interactive: Keep a real shell process alive under session_id and send
+            this command into it instead of spawning a fresh one-shot process.
+            Use this for anything stateful across calls that a plain subprocess
+            can't preserve: a Python/node REPL, an ssh/psql session, a watched
+            build. Output is captured once it goes quiet (idle_wait seconds of
+            no new output) or max_wait is reached, whichever comes first — it
+            is a heuristic, not real prompt parsing, so a command that goes
+            quiet while still working will look done early; use background=True
+            for those instead. First call with a given session_id starts the
+            shell; later calls with the same session_id reuse it.
+        idle_wait: Seconds of quiet output before an interactive call returns
+            (default 0.4). Raise it for chatty tools.
+        max_wait: Hard cap in seconds an interactive call will wait regardless
+            of idle_wait (default 20).
 
     Examples:
         terminal(command="ls -la")
         terminal(code="from pathlib import Path; Path('demo.txt').write_text('hello')")
         terminal(script="#!/bin/bash\\nmkdir -p build\\necho done")
         terminal(command="python3 app.py", background=True, session_id="app")
+        terminal(command="python3", interactive=True, session_id="repl")
+        terminal(command="print(1 + 1)", interactive=True, session_id="repl")
     """
     # Auto-detect what was passed
     if code is not None:
@@ -63,6 +83,27 @@ async def _terminal_impl(
 
     workflow = (workflow or "general").strip() or "general"
     effective_workdir = session.resolve_workdir(session_id, workdir)
+
+    if interactive:
+        if not session_id:
+            return error("interactive=True requires a session_id so the shell can be reused across calls")
+        result = await asyncio.to_thread(
+            interactive_session.send,
+            session_id,
+            effective_workdir,
+            payload,
+            idle_wait if idle_wait is not None else interactive_session._IDLE_DEFAULT,
+            max_wait if max_wait is not None else interactive_session._MAX_WAIT_DEFAULT,
+        )
+        if result["blocked"]:
+            return warning(message=result["reason"])
+        return success(data={
+            "output": result["output"],
+            "alive": result["alive"],
+            "session_id": session_id,
+            "mode": "interactive",
+            "workflow": workflow,
+        })
 
     # Handle cd — persist working directory per session
     leading_cd = None
@@ -138,6 +179,9 @@ async def terminal_direct(
     background: bool = False,
     session_id: str = None,
     workflow: str = "general",
+    interactive: bool = False,
+    idle_wait: float = None,
+    max_wait: float = None,
 ) -> dict:
     return await _terminal_impl(
         command=command,
@@ -150,6 +194,9 @@ async def terminal_direct(
         background=background,
         session_id=session_id,
         workflow=workflow,
+        interactive=interactive,
+        idle_wait=idle_wait,
+        max_wait=max_wait,
     )
 
 
@@ -164,6 +211,9 @@ async def terminal(
     background: bool = False,
     session_id: str = None,
     workflow: str = "general",
+    interactive: bool = False,
+    idle_wait: float = None,
+    max_wait: float = None,
 ) -> dict:
     return await terminal_direct(
         command=command,
@@ -176,6 +226,9 @@ async def terminal(
         background=background,
         session_id=session_id,
         workflow=workflow,
+        interactive=interactive,
+        idle_wait=idle_wait,
+        max_wait=max_wait,
     )
 
 
@@ -210,3 +263,24 @@ def terminal_get_change_log() -> dict:
     """Return all commands executed this session for audit/rollback."""
     changes = get_change_log()
     return success(data={"changes": changes, "count": len(changes)})
+
+
+def terminal_interactive_close_direct(session_id: str) -> dict:
+    """Close a persistent interactive shell session and free its process."""
+    if not session_id:
+        return error("session_id required")
+    closed = interactive_session.close(session_id)
+    return success(data={"session_id": session_id, "closed": closed})
+
+
+def terminal_interactive_list_direct() -> dict:
+    """List session_ids with a live interactive shell."""
+    return success(data={"sessions": interactive_session.list_sessions()})
+
+
+def terminal_interactive_close(session_id: str) -> dict:
+    return terminal_interactive_close_direct(session_id)
+
+
+def terminal_interactive_list() -> dict:
+    return terminal_interactive_list_direct()

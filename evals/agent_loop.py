@@ -386,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
         args.output.write_text(rendered + "\n", encoding="utf-8")
     else:
         print(rendered)
+    from evals.benchmark_store import save_benchmark
+    save_benchmark(report, benchmark_id=f"{args.mode}-{int(time.time())}")
     return 0 if report["passed"] == report["total"] else 1
 
 

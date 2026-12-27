@@ -87,6 +87,7 @@ logs/
 tools/plugins/*.py
 !tools/plugins/__init__.py
 !tools/plugins/runner.py
+!tools/plugins/sdk.py
 
 # Plugin registry and runtime state (local only)
 .penzer/

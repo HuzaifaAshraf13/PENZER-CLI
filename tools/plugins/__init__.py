@@ -13,9 +13,11 @@ from pathlib import Path
 _PLUGIN_DIR = Path(__file__).parent
 _REGISTRY_PATH = Path(".penzer") / "plugin_registry.json"
 
-_ALLOWED_PLUGIN_IMPORTS = {"json", "math", "re", "statistics", "datetime"}
+_ALLOWED_PLUGIN_IMPORTS = {
+    "json", "math", "re", "statistics", "datetime",
+}
 _BLOCKED_PLUGIN_NAMES = {
-    "os", "sys", "subprocess", "socket", "shutil", "pathlib", "requests",
+    "os", "sys", "subprocess", "socket", "shutil", "pathlib", "requests", "builtins",
     "httpx", "eval", "exec", "compile", "open", "__import__", "input",
     "__builtins__", "getattr", "globals", "locals", "vars", "object", "type", "dir",
 }
@@ -45,7 +47,7 @@ class SandboxedPlugin:
                 self.module_name, self.function_name,
             ]
         else:
-            command = [sys.executable, str(runner), self.module_name, self.function_name]
+            raise RuntimeError("Plugin execution requires bubblewrap (bwrap)")
         try:
             result = subprocess.run(
                 command,
@@ -97,6 +99,8 @@ def validate_plugin_source(source: str) -> None:
             raise ValueError(f"Plugin uses blocked capability: {node.id.strip()}")
         elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
             raise ValueError("Plugin uses blocked dunder access")
+        elif isinstance(node, ast.Attribute) and node.attr in {"open", "getattr", "globals", "locals"}:
+            raise ValueError("Plugin uses blocked dynamic access")
         elif isinstance(node, (ast.Global, ast.Nonlocal, ast.Lambda)):
             raise ValueError("Plugin contains a blocked dynamic construct")
     for index, statement in enumerate(tree.body):
@@ -106,7 +110,12 @@ def validate_plugin_source(source: str) -> None:
             and isinstance(statement.value, ast.Constant)
             and isinstance(statement.value.value, str)
         )
-        if not is_docstring and not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        is_allowed_import = isinstance(statement, (ast.Import, ast.ImportFrom))
+        if (
+            not is_docstring
+            and not is_allowed_import
+            and not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        ):
             raise ValueError("Plugin top level may only contain a docstring and function or class definitions")
 
 
@@ -136,6 +145,14 @@ def load_plugin_tools():
 def list_plugin_metadata():
     """Return lightweight metadata for discovered plugins for CLI inspection."""
     metadata = []
+    manifests = {}
+    for manifest_path in sorted(_PLUGIN_DIR.glob("*.manifest.json")):
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest, dict) and manifest.get("name"):
+                manifests[str(manifest["name"]).replace("-", "_")] = manifest
+        except (OSError, json.JSONDecodeError):
+            continue
     for path in sorted(_PLUGIN_DIR.glob("*.py")):
         if path.name.startswith("_") or path.name == "__init__.py":
             continue
@@ -147,6 +164,7 @@ def list_plugin_metadata():
                 "name": path.stem,
                 "module": f"tools.plugins.{path.stem}",
                 "functions": [name for name, _ in functions],
+                "manifest": manifests.get(path.stem),
             })
         except Exception:
             continue

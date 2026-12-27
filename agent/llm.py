@@ -16,6 +16,11 @@ from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
 import env_config
 from agent.penzermodule.context import estimate_tokens
+from agent.provider_profiles import (
+    classify_failure,
+    load_provider_profiles,
+    should_fallback,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,19 +97,27 @@ class LLMModel:
             await self._client.aclose()
 
     async def create_chat_completion(
-        self, messages: List[Dict[str, str]], max_tokens: Optional[int] = None, temperature: float = 0.7
+        self,
+        messages: List[Dict[str, str]],
+        max_tokens: Optional[int] = None,
+        temperature: float = 0.7,
+        model_override: Optional[str] = None,
     ) -> str:
         self.last_usage = None
         if self.provider == "gemini":
-            return await self._call_gemini(messages, max_tokens, temperature)
+            return await self._call_gemini(messages, max_tokens, temperature, model_override)
         elif self.provider == "anthropic":
-            return await self._call_anthropic(messages, max_tokens, temperature)
+            return await self._call_anthropic(messages, max_tokens, temperature, model_override)
         else:
             # OpenAI, OpenRouter, local, and any OpenAI-compatible
-            return await self._call_openai_compatible(messages, max_tokens, temperature)
+            return await self._call_openai_compatible(messages, max_tokens, temperature, model_override)
 
     async def _call_openai_compatible(
-        self, messages: List[Dict[str, str]], max_tokens: Optional[int], temperature: float
+        self,
+        messages: List[Dict[str, str]],
+        max_tokens: Optional[int],
+        temperature: float,
+        model_override: Optional[str] = None,
     ) -> str:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -112,7 +125,7 @@ class LLMModel:
         # If the URL already ends with /v1, don't add another one
         base = self.url if "/v1" in self.url else f"{self.url}/v1"
         payload = {
-            "model": self.model_name,
+            "model": model_override or self.model_name,
             "messages": messages,
             "temperature": temperature,
         }
@@ -137,12 +150,19 @@ class LLMModel:
         return content or ""
 
     async def _call_gemini(
-        self, messages: List[Dict[str, str]], max_tokens: Optional[int], temperature: float
+        self,
+        messages: List[Dict[str, str]],
+        max_tokens: Optional[int],
+        temperature: float,
+        model_override: Optional[str] = None,
     ) -> str:
         # Gemini uses a different structure; we flatten all messages into a single text prompt
         # with role labels. This is not perfect but works for instruction-tuned models.
         prompt = "\n".join([f"{m['role'].upper()}: {m['content']}" for m in messages])
-        url = self.url if "?" in self.url else f"{self.url}?key={self.api_key}"
+        url = self.url
+        if model_override:
+            url = re.sub(r"/models/[^/:?]+", f"/models/{model_override}", url)
+        url = url if "?" in url else f"{url}?key={self.api_key}"
         generation_config = {"temperature": temperature}
         if max_tokens is not None:
             generation_config["maxOutputTokens"] = max_tokens
@@ -164,13 +184,17 @@ class LLMModel:
         return payload["candidates"][0]["content"]["parts"][0]["text"]
 
     async def _call_anthropic(
-        self, messages: List[Dict[str, str]], max_tokens: Optional[int], temperature: float
+        self,
+        messages: List[Dict[str, str]],
+        max_tokens: Optional[int],
+        temperature: float,
+        model_override: Optional[str] = None,
     ) -> str:
         # Anthropic separates system prompt from conversation
         system = next((m["content"] for m in messages if m["role"] == "system"), "")
         msgs = [m for m in messages if m["role"] != "system"]
         payload = {
-            "model": self.model_name,
+            "model": model_override or self.model_name,
             "system": system,
             "messages": msgs,
             "temperature": temperature,
@@ -201,6 +225,29 @@ class LLM:
         self.provider = getattr(self.model, "provider", "unknown")
         self.call_count = 0
         self.token_estimate = 0
+        self.fallback_attempts: list[dict[str, Any]] = []
+        # Tiered model routing: internal, mechanical calls (history
+        # compaction, intent/classification-style helper calls — anything
+        # that isn't the main reasoning step) can route through a cheaper
+        # model id on the SAME provider/endpoint, instead of always paying
+        # for the primary model. Opt-in and zero-cost if unset: an unset
+        # tier falls back to self.model_name, so behavior is unchanged
+        # unless these are configured.
+        #   LLM_MODEL_MID  — e.g. a mid-size model for moderate helper tasks
+        #   LLM_MODEL_LOW  — e.g. a small/cheap model for compaction, summaries
+        self._tier_models = {
+            "mid": os.getenv("LLM_MODEL_MID", "").strip().strip("\"'") or None,
+            "low": os.getenv("LLM_MODEL_LOW", "").strip().strip("\"'") or None,
+        }
+
+    def _resolve_tier(self, tier: Optional[str]) -> Optional[str]:
+        """Map a tier name to a model id override, or None to use the
+        default/primary model. Unknown or unconfigured tiers fall back to
+        the primary model rather than erroring — tiering is an
+        optimization, never a requirement for a call to succeed."""
+        if not tier or tier == "high":
+            return None
+        return self._tier_models.get(tier)
 
     def _init_model(self) -> LLMModel:
         load_dotenv(str(PROJECT_ROOT / ".env"), override=False)
@@ -315,7 +362,12 @@ class LLM:
         return tool_calls, cleaned
 
     # ---------- Retry logic ----------
-    async def _call_with_backoff(self, messages: List[Dict[str, str]], max_tokens: Optional[int] = None) -> str:
+    async def _call_with_backoff(
+        self,
+        messages: List[Dict[str, str]],
+        max_tokens: Optional[int] = None,
+        model_override: Optional[str] = None,
+    ) -> str:
         last_error = None
         attempt = 0
         rate_limit_retries = 0
@@ -326,7 +378,9 @@ class LLM:
             if wait:
                 await asyncio.sleep(wait)
             try:
-                return await self.model.create_chat_completion(messages, max_tokens=max_tokens)
+                return await self.model.create_chat_completion(
+                    messages, max_tokens=max_tokens, model_override=model_override
+                )
             except httpx.HTTPStatusError as e:
                 if e.response.status_code == 429:
                     if rate_limit_retries >= 4:
@@ -356,26 +410,87 @@ class LLM:
         raise RuntimeError(f"LLM failed after retries: {last_error}")
 
     # ---------- Main chat entry point ----------
-    async def chat(self, system: str, messages: List[Dict[str, str]], max_tokens: Optional[int] = None) -> Dict[str, Any]:
+    async def chat(
+        self,
+        system: str,
+        messages: List[Dict[str, str]],
+        max_tokens: Optional[int] = None,
+        tier: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Send a chat request and return a dict with:
           - content (str): the answer text
           - tool_calls (list): each with id, name, arguments
           - assumptions (list): optional belief-state fields
           - unknowns (list): optional belief-state fields
+
+        tier: "high" (default/unset) uses the primary model. "mid"/"low"
+        route to LLM_MODEL_MID/LLM_MODEL_LOW if configured, else silently
+        fall back to the primary model. Use a lower tier for mechanical
+        helper calls (history compaction, classification) that don't need
+        the primary model's reasoning quality — see _resolve_tier.
         """
         prompt = [{"role": "system", "content": system}] + messages
+        model_override = self._resolve_tier(tier)
 
         def failure(message: str, error_type: str) -> Dict[str, Any]:
             return {"content": message, "tool_calls": [], "error": True, "error_type": error_type}
 
         try:
-            raw = await self._call_with_backoff(prompt, max_tokens=max_tokens)
-            if not (raw or "").strip():
-                raw = await self._call_with_backoff(prompt, max_tokens=max_tokens)
+            fallback_attempts: list[dict[str, Any]] = []
+            candidates: list[tuple[str, str | None, Any]] = [
+                ("primary", model_override, self.model),
+            ]
+            for profile in load_provider_profiles():
+                if profile.api_url or profile.api_key:
+                    fallback_model = LLMModel(
+                        profile.api_key,
+                        profile.api_url,
+                        model_name=profile.model,
+                    )
+                    candidates.append((profile.name, profile.model, fallback_model))
+                else:
+                    candidates.append((profile.name, profile.model, self.model))
+            raw = ""
+            selected_transport = self.model
+            for candidate_index, candidate in enumerate(candidates):
+                candidate_name, candidate_model, candidate_transport = candidate
+                try:
+                    if candidate_name == "primary":
+                        raw = await self._call_with_backoff(
+                            prompt,
+                            max_tokens=max_tokens,
+                            model_override=candidate_model,
+                        )
+                    else:
+                        raw = await candidate_transport.create_chat_completion(
+                            prompt,
+                            max_tokens=max_tokens,
+                            model_override=candidate_model,
+                        )
+                    if raw and raw.strip():
+                        selected_transport = candidate_transport
+                        break
+                except Exception as exc:
+                    classification = classify_failure(exc)
+                    fallback_attempts.append({
+                        "candidate": candidate_name,
+                        "classification": classification,
+                    })
+                    if candidate_index >= len(candidates) - 1 or not should_fallback(classification):
+                        raise
+                    logger.warning(
+                        "LLM fallback after %s: trying %s",
+                        classification,
+                        candidates[candidate_index + 1][0],
+                    )
+                    continue
+            if not fallback_attempts:
+                fallback_attempts = []
+            self.fallback_attempts = list(fallback_attempts)
             raw = raw or ""
             self.call_count += 1
-            usage = getattr(self.model, "last_usage", None) or {}
+            usage = getattr(selected_transport, "last_usage", None) or {}
             reported_total = (
                 usage.get("total_tokens")
                 or usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)

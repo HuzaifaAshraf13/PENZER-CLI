@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from urllib.request import urlopen
 
-VERSION = "0.2.0"
+VERSION = "0.3.0rc1"
 
 
 def _version_tuple(version: str) -> tuple[int, ...]:

@@ -23,6 +23,8 @@ SLASH_COMMANDS = (
     "/help", "/memory", "/plan", "/clear", "/resume", "/exit", "/quit",
     "/plugins", "/doctor", "/activity", "/drawer", "/checkpoints", "/dashboard",
     "/benchmark", "/profile", "/apikey", "/update", "/state", "/jobs",
+    "/tasks", "/pause", "/cancel", "/queue", "/workflow", "/export",
+    "/attach", "/logs", "/plugin", "/capabilities", "/knowledge",
 )
 SUPPORTED_COMMANDS = frozenset(command[1:] for command in SLASH_COMMANDS)
 

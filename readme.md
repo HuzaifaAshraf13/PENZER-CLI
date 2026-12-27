@@ -21,6 +21,8 @@ If you want an AI assistant for the terminal, this project is built for that. It
 
 ### Install using the project setup script
 
+Python 3.10 or later is required.
+
 ```bash
 git clone https://github.com/HuzaifaAshraf13/PENZER-CLI
 cd PENZER-CLI
@@ -28,7 +30,9 @@ chmod +x setup.sh
 ./setup.sh
 ```
 
-This creates the local virtual environment, installs the project, and adds the `penzer` launcher to your user bin directory.
+This creates the local virtual environment, installs the project dependencies,
+and adds the `penzer` launcher to your user bin directory. The setup script
+does not install a model provider or external browser/sandbox binaries.
 
 Then run:
 
@@ -78,19 +82,45 @@ This is much easier for new users than failing with a crash.
 
 ## Configure with a cloud API
 
-Create a `.env` file in the project root:
+For live model usage through OpenRouter, create an OpenRouter API key and
+create a `.env` file in the project root:
 
 ```bash
 touch .env
 ```
 
-Then add:
+Add these settings:
 
 ```env
-LLM_API_KEY="your-api-key-here"
-LLM_API_URL="https://api.openai.com/v1"
-LLM_MODEL="gpt-4o-mini"
+LLM_API_KEY="your-openrouter-api-key"
+LLM_API_URL="https://openrouter.ai/api/v1"
+LLM_MODEL="openai/gpt-4o-mini"
 ```
+
+Choose a model available to your OpenRouter account. OpenRouter credentials
+are required when using OpenRouter; keep the `.env` file private and never
+commit the key. Penzer can also use other supported OpenAI-compatible/cloud
+endpoints or a local server.
+
+Optional — tiered model routing. Mechanical helper calls (history
+compaction today; see `agent/penzermodule/context.py`) can use a cheaper
+model id on the same provider/endpoint instead of always paying for
+`LLM_MODEL`. Leave unset and nothing changes:
+
+```env
+LLM_MODEL_MID="gpt-4o-mini"
+LLM_MODEL_LOW="gpt-4o-nano"
+```
+
+Optional — provider fallback profiles:
+
+```env
+PENZER_FALLBACK_MODELS="openai/gpt-4o-mini,anthropic/claude-3.5-sonnet"
+```
+
+`PENZER_FALLBACK_MODELS` tries alternate model IDs at the configured provider.
+`PENZER_MODEL_PROFILES` can define named model profiles; profile credentials
+must be kept out of source control.
 
 ---
 
@@ -130,6 +160,13 @@ apikey local http://localhost:8000
 ---
 
 ## Browser automation
+
+Browser automation requires Google Chrome or Chromium installed on the host.
+The Python `cdpify` client is installed from `requirements.txt`; the browser
+binary is an external system requirement. For Debian/Ubuntu, install a
+Chromium package available for your release, or install Google Chrome using
+Google's official instructions. Confirm the binary is discoverable on `PATH`.
+
 **Features:**
 - Chrome DevTools Protocol via cdpify
 - Headless or optional visible Chrome control (search, open, navigate)
@@ -146,6 +183,25 @@ browser and handle user-assisted login or site challenges. Profiles contain
 cookies and other site data, so keep them private. These options do not bypass
 site access controls.
 
+## Sandboxed plugin execution
+
+Plugin tools execute in a Bubblewrap (`bwrap`) sandbox. Install Bubblewrap
+using your distribution's package manager (for example, `sudo apt install
+bubblewrap` on Debian/Ubuntu). Penzer fails closed when Bubblewrap is
+unavailable; plugin code is not run unsandboxed.
+
+## Release-candidate environment limitations
+
+- Cloud model requests require valid provider credentials and network access.
+- OpenRouter and alternate-provider behavior may vary by account, model
+  availability, rate limits, and provider API compatibility.
+- Browser automation requires a usable Chrome/Chromium installation; it may
+  also depend on network access and the target site's behavior.
+- Plugin execution requires Bubblewrap support from the host kernel and
+  installation. It is disabled rather than run without that sandbox.
+- Local-model use is supported when a compatible local server is configured;
+  it does not require OpenRouter credentials.
+
 ---
 
 ## Main commands
@@ -159,6 +215,17 @@ state         Show current execution state
 memory        Show saved facts and memory state
 checkpoints   Show saved checkpoints
 resume        Resume the last interrupted task
+tasks         Show durable task records
+pause         Pause the active task
+cancel        Cancel the active task
+queue         Show or queue an instruction
+workflow      List workflows or run: workflow run <id> <goal>
+export        Export a session to JSON or Markdown
+attach        Attach a local file
+logs          Browse durable execution events
+plugin        Scaffold a plugin
+capabilities  Start or stop optional capabilities
+knowledge     Show knowledge provenance and retrieval audits
 update        Check for updates
 exit          Exit Penzer
 ```
@@ -179,7 +246,7 @@ PENZER-CLI/
 ├── session/                # Memory and state history
 ├── tools/                  # Tools and plugins
 ├── logs/                   # Log files
-├── tests/                  # Regression tests
+├── evals/                  # Unit and replay evaluation suites
 └── env/                    # Local virtual environment
 ```
 

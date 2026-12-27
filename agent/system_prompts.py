@@ -49,7 +49,11 @@ OUTPUT: one JSON object per turn.
 
 TOOLS
   terminal      {"command": "...", "timeout": 600, "background": true, "session_id": "..."}   (timeout/background optional)
+    interactive: {"command": "...", "interactive": true, "session_id": "..."} keeps a real shell alive under session_id
+    across calls (REPLs, ssh/psql, watched builds) instead of one process per call. Same session_id reuses the shell;
+    output returns once it goes quiet (idle_wait, default 0.4s) or max_wait (default 20s) is hit, whichever first.
   terminal_check_job {"job_id": "..."}   terminal_list_jobs {"status": "running"}
+  terminal_interactive_close {"session_id": "..."}   terminal_interactive_list {}
   file_editor   {"action": "read|write|append|replace|create|delete|list", "filepath": "...", "content": "...", "find": "...", "replace": "...", "line_start": 1, "line_end": 50}
   memory        {"action": "store|get|list|delete|get_observation", "key": "...", "value": "...", "execution_id": "...", "offset": 0, "limit": 8000, "scope": "global|user|project|task|session"}   persistent scoped memory; page original tool output by execution_id/offset
   planning      {"action": "create", "goal": "...", "steps": [...]}

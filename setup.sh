@@ -17,14 +17,16 @@ echo "[*] Checking Python..."
 PYTHON_CMD="python3"
 
 if ! command -v "$PYTHON_CMD" >/dev/null 2>&1; then
-  echo "[!] Python 3.14 is required but python3 was not found."
+  echo "[!] Python 3.10+ is required but python3 was not found."
   exit 1
 fi
 
 PYTHON_VERSION=$("$PYTHON_CMD" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+PYTHON_MAJOR=$("$PYTHON_CMD" -c 'import sys; print(sys.version_info.major)')
+PYTHON_MINOR=$("$PYTHON_CMD" -c 'import sys; print(sys.version_info.minor)')
 
-if [ "$PYTHON_VERSION" != "3.14" ]; then
-  echo "[!] Penzer requires Python 3.14+."
+if [ "$PYTHON_MAJOR" -lt 3 ] || { [ "$PYTHON_MAJOR" -eq 3 ] && [ "$PYTHON_MINOR" -lt 10 ]; }; then
+  echo "[!] Penzer requires Python 3.10+."
   echo "[!] Found Python $PYTHON_VERSION."
   exit 1
 fi

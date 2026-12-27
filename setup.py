@@ -46,7 +46,7 @@ setup(
     py_modules=["cli", "config", "logger", "version", "env_config", "build"],
 
     # Support broadly available Python versions on Linux and other environments.
-    python_requires=">=3.9",
+    python_requires=">=3.10",
 
     install_requires=requirements,
 
@@ -76,7 +76,6 @@ setup(
         "License :: OSI Approved :: MIT License",
         "Operating System :: POSIX :: Linux",
         "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.9",
         "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",

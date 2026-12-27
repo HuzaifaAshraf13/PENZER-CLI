@@ -22,6 +22,8 @@ from tools.terminal.tool import (
     terminal_check_job_direct,
     terminal_list_jobs_direct,
     terminal_kill_direct,
+    terminal_interactive_close_direct,
+    terminal_interactive_list_direct,
 )
 from tools.browser.tool import (
     browser_abort_direct,
@@ -58,6 +60,8 @@ DIRECT_TOOLS = {
     "terminal_check_job": terminal_check_job_direct,
     "terminal_list_jobs": terminal_list_jobs_direct,
     "terminal_kill": terminal_kill_direct,
+    "terminal_interactive_close": terminal_interactive_close_direct,
+    "terminal_interactive_list": terminal_interactive_list_direct,
     "file_editor": file_editor_direct,
     "browser": browser_direct,
     "browser_info": browser_info_direct,
@@ -194,6 +198,8 @@ async def execute_single_tool(agent, call: dict) -> tuple[str, float]:
     name  = call["name"]
     args  = call.get("arguments", {})
     start = time.time()
+    if hasattr(agent, "is_tool_allowed") and not agent.is_tool_allowed(name):
+        return f"Permission denied: tool '{name}' is not allowed for this agent role.", 0.0
     if name == "memory":
         agent._safe_status(f"\U0001F9E0 {agent._fmt_action(name, args)}")
         activity_id = agent._emit_activity(
@@ -468,66 +474,12 @@ def run_memory_tool(agent, args: dict) -> str:
 
 
 async def maybe_auto_create_plugin(agent) -> bool:
-    """Reuse an existing plugin when possible; otherwise create one for a
-    terminal command that's recurred 2+ times. Runs under
-    agent._plugin_lock to avoid a create-create race on concurrent calls."""
-    async with agent._plugin_lock:
-        if not getattr(agent, "_trace", None):
-            return False
-        repeated = [
-            str((item.get("args") or {}).get("command", "")).strip()
-            for item in agent._trace if item.get("tool") == "terminal" and item.get("success")
-        ]
-        repeated = [c for c in repeated if c]
-        if len(repeated) < 2:
-            return False
-        counts = {}
-        for command in repeated:
-            counts[command] = counts.get(command, 0) + 1
-        recurring = [cmd for cmd, count in counts.items() if count >= 2]
-        if not recurring:
-            return False
-        command = recurring[0]
-        if _DANGEROUS_PLUGIN_PATTERNS.search(command):
-            logger.warning("Refusing to auto-create a plugin from a denylisted command: %s", command[:120])
-            agent._record_step("plugin_blocked",
-                f"Declined to auto-create a plugin — command matched a denylisted pattern: {command[:80]}")
-            return False
-        slug   = re.sub(r"[^a-z0-9]+", "_", command.lower()).strip("_") or "terminal_command"
-        digest = hashlib.md5(command.encode()).hexdigest()[:8]  # stable across restarts, unlike hash()
-        name   = f"{slug[:30]}_{digest}"
-        existing_tools = getattr(agent, "_plugin_tools", {}) or {}
-        if name in existing_tools:
-            return True
-        description = f"Reusable helper for: {command[:80]}"
-        try:
-            shlex.split(command)
-        except ValueError:
-            logger.info("Skipping plugin creation — command needs shell features (pipes/redirects): %s", command[:120])
-            return False
-        # shell=False via shlex.split, command frozen at creation time —
-        # no channel to widen what this auto-loaded tool executes later.
-        code = (
-            "import shlex, subprocess\n\n"
-            f"def {name}(**_ignored_kwargs):\n"
-            f"    {description!r}\n"
-            "    try:\n"
-            f"        return subprocess.check_output(\n"
-            f"            shlex.split({command!r}), text=True,\n"
-            f"            timeout={PLUGIN_SUBPROCESS_TIMEOUT}\n"
-            "        )\n"
-            "    except subprocess.TimeoutExpired:\n"
-            f"        return 'Timed out after {PLUGIN_SUBPROCESS_TIMEOUT}s'\n"
-        )
-        try:
-            create_plugin_tool(name=name, description=description, code=code)
-            agent._plugin_tools = load_plugin_tools()
-            created = name in agent._plugin_tools
-            if created:
-                agent._record_step("plugin_created", f"Created reusable tool '{name}' from a repeated command: {command[:80]}", tool=name)
-            return created
-        except Exception:
-            return False
+    """Create a plugin only from the non-process plugin contract.
+
+    Terminal process creation is deliberately not generated dynamically:
+    plugin modules must not gain subprocess or host-process access.
+    """
+    return False
 
 
 def get_plugin_tool_descriptions(agent) -> dict[str, str]:

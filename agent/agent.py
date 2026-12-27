@@ -50,6 +50,19 @@ from agent.activity_timeline import emit_activity_event, update_activity_event, 
 from agent.penzermodule.resource_monitor import ResourceMonitor
 from agent.penzermodule import context, execution, intent, loop
 from agent.penzermodule.guard import LoopGuard
+from agent.orchestration import create_default_plan
+from agent.middleware import build_default_pipeline
+from agent.capability_lifecycle import CapabilityLifecycle
+from session.task_store import (
+    load_task,
+    save_task,
+    set_task_status,
+    enqueue_message,
+    dequeue_message,
+    clear_message_queue,
+    checkpoint_task,
+    get_ready_objectives,
+)
 from agent.config import (
     ITER_BY_COMPLEXITY, STUCK_MIN, MAX_FAILURES,
     MAX_RUNTIME_SECONDS, ABSOLUTE_MAX_ITER,
@@ -99,6 +112,17 @@ _LIVE_AGENTS: "weakref.WeakSet[PenzerAgent]" = weakref.WeakSet()
 _signal_installed = False
 
 
+def request_all_agents_shutdown() -> int:
+    count = 0
+    for agent in list(_LIVE_AGENTS):
+        try:
+            agent.request_shutdown()
+            count += 1
+        except Exception:
+            logger.exception("Error requesting agent shutdown")
+    return count
+
+
 def _install_shutdown_dispatcher() -> None:
     global _signal_installed
     if _signal_installed:
@@ -112,6 +136,9 @@ def _install_shutdown_dispatcher() -> None:
                 logger.exception("Error dispatching shutdown to an agent instance")
 
     try:
+        existing = signal.getsignal(signal.SIGINT)
+        if existing not in (None, signal.SIG_DFL, signal.SIG_IGN):
+            return
         signal.signal(signal.SIGINT, _dispatch)
         _signal_installed = True
     except ValueError:
@@ -122,6 +149,18 @@ class PenzerAgent:
     def __init__(self):
         self.llm      = LLM()
         self.tools    = {}
+        self._middleware = build_default_pipeline()
+        self._capabilities = CapabilityLifecycle()
+        try:
+            from tools.browser.tool import browser_close_all
+            self._capabilities.register("browser", stop=browser_close_all)
+        except Exception:
+            self._capabilities.register("browser")
+        try:
+            from tools.terminal.interactive_session import close_all
+            self._capabilities.register("terminal", stop=close_all)
+        except Exception:
+            self._capabilities.register("terminal")
         self.history  = load_history()
         self._memory_session_id = f"{int(time.time() * 1000)}_{random.randint(1000, 9999)}"
         self.on_status: Callable[[str], None] = lambda m: None
@@ -140,6 +179,9 @@ class PenzerAgent:
         _install_shutdown_dispatcher()
 
     def _reset(self):
+        self._active_task: dict | None = None
+        self._active_task_id: str | None = None
+        self._tool_policy: frozenset[str] | None = None
         self._cache:               dict  = {}
         self._trace:               list  = []
         self._failures:            int   = 0
@@ -205,9 +247,153 @@ class PenzerAgent:
     # ------------------------------------------------------------------
     def _handle_shutdown(self, signum, frame):
         self._shutdown = True
+        try:
+            self.pause_active_task()
+        except Exception:
+            logger.exception("Could not persist paused task state")
 
     def request_shutdown(self) -> None:
         self._handle_shutdown(None, None)
+
+    def pause_active_task(self) -> dict | None:
+        if self._active_task is None:
+            return None
+        set_task_status(self._active_task, "paused")
+        checkpoint_task(self._active_task, {
+            "reason": "user_pause",
+            "run_id": self._run_id,
+            "iteration": self._iteration,
+        })
+        save_task(self._active_task)
+        return dict(self._active_task)
+
+    def resume_active_task_state(self) -> dict | None:
+        if self._active_task is None:
+            return None
+        set_task_status(self._active_task, "running")
+        checkpoint_task(self._active_task, {
+            "reason": "resume",
+            "run_id": self._run_id,
+            "iteration": self._iteration,
+        })
+        save_task(self._active_task)
+        return dict(self._active_task)
+
+    def cancel_active_task(self) -> dict | None:
+        if self._active_task is None:
+            return None
+        set_task_status(self._active_task, "cancelled")
+        checkpoint_task(self._active_task, {
+            "reason": "user_cancel",
+            "run_id": self._run_id,
+            "iteration": self._iteration,
+        })
+        save_task(self._active_task)
+        self._shutdown = True
+        self._failed = True
+        return dict(self._active_task)
+
+    def queue_user_message(self, message: str) -> dict:
+        if self._active_task is None:
+            raise RuntimeError("No active task")
+        queued = enqueue_message(self._active_task, message)
+        save_task(self._active_task)
+        return queued
+
+    def dequeue_user_message(self) -> dict | None:
+        if self._active_task is None:
+            return None
+        queued = dequeue_message(self._active_task)
+        if queued is not None:
+            save_task(self._active_task)
+        return queued
+
+    def clear_user_message_queue(self) -> int:
+        if self._active_task is None:
+            return 0
+        removed = clear_message_queue(self._active_task)
+        save_task(self._active_task)
+        return removed
+
+    def get_active_task(self) -> dict | None:
+        return dict(self._active_task) if self._active_task is not None else None
+
+    def start_workflow(self, goal: str, workflow_id: str,
+                       execution_config: dict | None = None) -> dict:
+        from agent.workflows import execute_workflow
+        task = execute_workflow(goal, workflow_id, execution_config)
+        set_task_status(task, "running")
+        save_task(task)
+        self._active_task = task
+        self._active_task_id = task["task_id"]
+        self._goal = goal
+        self._context_state.objective = goal
+        return dict(task)
+
+    async def start_capability(self, name: str) -> dict:
+        return await self._capabilities.start(name)
+
+    async def stop_capability(self, name: str) -> dict:
+        return await self._capabilities.stop(name)
+
+    def list_capabilities(self) -> list[dict]:
+        return self._capabilities.status()
+
+    def update_active_objective(self, objective_id: str, status: str,
+                                *, result: Any = None, error: str | None = None,
+                                evidence: list[dict] | None = None,
+                                artifacts: list[str] | None = None) -> dict:
+        if self._active_task is None:
+            raise RuntimeError("No active task")
+        from session.task_store import transition_objective
+        objective = transition_objective(
+            self._active_task,
+            objective_id,
+            status,
+            result=result,
+            error=error,
+            evidence=evidence,
+            artifacts=artifacts,
+        )
+        if evidence is not None:
+            verification_status = (
+                "passed" if all(bool(item.get("passed", False)) for item in evidence)
+                else "failed"
+            )
+            for stored_objective in self._active_task["objectives"]:
+                if stored_objective.get("id") == objective_id:
+                    stored_objective["verification_status"] = verification_status
+                    objective["verification_status"] = verification_status
+                    break
+        save_task(self._active_task)
+        return objective
+
+    def set_role_tool_policy(self, role: str = "main") -> frozenset[str] | None:
+        if role == "main":
+            self._tool_policy = None
+        else:
+            from agent.specialists import SPECIALIST_ROLES
+            policy = SPECIALIST_ROLES.get(role)
+            self._tool_policy = policy.allowed_tools if policy else frozenset()
+        return self._tool_policy
+
+    def is_tool_allowed(self, tool_name: str) -> bool:
+        if self._tool_policy is None:
+            return True
+        return tool_name in self._tool_policy
+
+    async def execute_specialist(self, objective: dict, role: str = "analysis",
+                                 relevant_context: str = "", artifacts: list[str] | None = None,
+                                 instructions: str = "") -> dict:
+        from agent.specialists import execute_specialist
+        return await execute_specialist(
+            self,
+            objective,
+            role=role,
+            relevant_context=relevant_context,
+            artifacts=artifacts,
+            instructions=instructions,
+        )
 
     def _safe_status(self, message: str) -> None:
         try:
@@ -254,6 +440,9 @@ class PenzerAgent:
             success = False
         if not self._persist_resume_snapshot():
             success = False
+        if self._active_task is not None and not save_task(self._active_task):
+            success = False
+            self._persistence_failed = True
         return success
 
     # ------------------------------------------------------------------
@@ -681,6 +870,11 @@ class PenzerAgent:
             self._goal = snapshot["goal"]
         if isinstance(snapshot.get("run_id"), str):
             self._run_id = snapshot["run_id"]
+        if isinstance(snapshot.get("active_task_id"), str):
+            self._active_task_id = snapshot["active_task_id"]
+            restored_task = load_task(self._active_task_id)
+            if isinstance(restored_task, dict):
+                self._active_task = restored_task
         self._recovered_tool_calls.clear()
         self._recovered_tool_results.clear()
         self._recovery_pending_tool_calls.clear()
@@ -869,6 +1063,7 @@ class PenzerAgent:
                 done = False
             saved = save_last_run({
                 "goal": self._goal, "run_id": self._run_id, "iteration": self._iteration,
+                "active_task_id": self._active_task_id,
                 "status": status,
                 "history_version": self._history_version, "history": self.history, "trace": self._trace,
                 "resume_state": self._resume_state,
@@ -1066,7 +1261,17 @@ class PenzerAgent:
             result = await self.resume_last_task(user_input=user_input)
             if result != "No interrupted task to resume.":
                 return result
+        workflow_task = None
+        if (
+            self._active_task is not None
+            and self._active_task.get("status") in {"pending", "running"}
+            and self._active_task.get("original_request") == user_input
+        ):
+            workflow_task = self._active_task
         self._reset()
+        if workflow_task is not None:
+            self._active_task = workflow_task
+            self._active_task_id = workflow_task["task_id"]
         self._goal             = user_input
         self._context_state.objective = user_input
         self._tools_allowed = intent.allows_tool_execution(user_input)
@@ -1086,6 +1291,8 @@ class PenzerAgent:
             reset_memory_scope(scope_token)
 
     async def _run_with_memory_scope(self, user_input: str) -> str:
+        middleware_context = await self._middleware.run(self, user_input, "before")
+        user_input = middleware_context.goal
         self._bootstrap_plan(user_input)
         self._mark_plan_step("understand_goal", "running", "collecting context")
         self._complexity_score = score_complexity(user_input)
@@ -1222,6 +1429,14 @@ class PenzerAgent:
             logger.exception("Error during _finalize bookkeeping")
             self._persistence_failed = True
 
+        if self._active_task is not None:
+            if completion_requested:
+                set_task_status(self._active_task, "completed")
+            elif self._failed:
+                set_task_status(self._active_task, "failed")
+            elif self._active_task.get("status") not in {"paused", "cancelled"}:
+                set_task_status(self._active_task, "running")
+
         persisted = self._persist_all()
         if not persisted:
             self._persistence_failed = True
@@ -1262,6 +1477,12 @@ class PenzerAgent:
                 f"{result}\n\n[Warning: task state could not be fully saved. "
                 "The task is not recorded as durably completed; review recovery state before continuing.]"
             )
+        await self._middleware.run(
+            self,
+            user_input,
+            "after",
+            {"result": str(result)[:1000], "status": self._task_status()},
+        )
         return result
 
     def _record_conversational_turn(self, user_input: str, answer: str) -> str:
@@ -1385,6 +1606,27 @@ class PenzerAgent:
         """Create a lightweight explicit plan so the loop can distinguish
         active work from completion or recovery without adding a second
         manager class."""
+        if self._active_task is None:
+            self._active_task = create_default_plan(goal)
+            self._active_task_id = self._active_task["task_id"]
+        set_task_status(self._active_task, "running")
+        if self._active_task_id is None:
+            self._active_task_id = self._active_task["task_id"]
+            save_task(self._active_task)
+        workflow_snapshot = self._active_task.get("workflow_snapshot") or {}
+        if workflow_snapshot.get("workflow_id") and workflow_snapshot.get("workflow_id") != "default":
+            steps = []
+            for objective in self._active_task.get("objectives", []):
+                steps.append({
+                    "id": str(objective["id"]),
+                    "title": str(objective.get("description") or objective["id"]),
+                    "status": str(objective.get("status") or "pending"),
+                    "reason": "",
+                    "dependencies": list(objective.get("dependencies", []) or []),
+                })
+            self._plan = steps
+            self._safe_plan()
+            return
         action_words = [w for w in str(goal).split() if len(w) > 3][:6]
         steps = [
             {"id": "understand_goal", "title": "Understand the goal", "status": "pending", "reason": ""},
@@ -1568,6 +1810,32 @@ class PenzerAgent:
         return "Nmap scan completed.\n\n" + "\n".join(lines)
 
     async def _execute_tool_calls(self, filtered_calls: list, i: int) -> str | None:
+        workflow_objective_succeeded = True
+        for call in filtered_calls:
+            name = str(call.get("name", ""))
+            if name in {"browser", "terminal"}:
+                try:
+                    await self.start_capability(name)
+                except Exception:
+                    logger.exception("Could not activate capability %s", name)
+        active_objective = None
+        if self._active_task is not None:
+            workflow_snapshot = self._active_task.get("workflow_snapshot") or {}
+            if workflow_snapshot.get("workflow_id") and workflow_snapshot.get("workflow_id") != "default":
+                ready = get_ready_objectives(self._active_task)
+                if ready:
+                    active_objective = ready[0]
+                    try:
+                        from session.task_store import transition_objective
+                        transition_objective(
+                            self._active_task,
+                            active_objective["id"],
+                            "running",
+                            result="objective execution started",
+                        )
+                        save_task(self._active_task)
+                    except Exception:
+                        logger.exception("Could not mark workflow objective running")
         for c in filtered_calls:
             self._record_step("tool_call", f"{c['name']} {self._fmt_action(c['name'], c.get('arguments', {}))}",
                                tool=c["name"], args=c.get("arguments", {}))
@@ -1603,6 +1871,8 @@ class PenzerAgent:
         for index, (c, (raw, elapsed)) in enumerate(zip(filtered_calls, results)):
             name  = c["name"]
             ok    = not self._is_error(raw)
+            if not ok:
+                workflow_objective_succeeded = False
             etype = self._categorize_error(raw) if not ok else None
             flagged = scan_instruction_like_patterns(str(raw))
             if flagged:
@@ -1812,6 +2082,24 @@ class PenzerAgent:
                     self._persist_all()
                     return direct_answer
 
+        if active_objective is not None:
+            try:
+                from session.task_store import transition_objective
+                transition_objective(
+                    self._active_task,
+                    active_objective["id"],
+                    "completed" if workflow_objective_succeeded else "failed",
+                    result="objective tool batch completed",
+                    error=None if workflow_objective_succeeded else "One or more objective tool calls failed",
+                    evidence=[{
+                        "kind": "tool_batch",
+                        "passed": workflow_objective_succeeded,
+                        "tool_count": len(filtered_calls),
+                    }],
+                )
+                save_task(self._active_task)
+            except Exception:
+                logger.exception("Could not finalize workflow objective")
         self._persist_all()
         return None
 
@@ -2038,6 +2326,32 @@ class PenzerAgent:
         except Exception:
             logger.exception("Context memory retrieval failed")
             memory = ""
+        if memory:
+            try:
+                from agent.knowledge_catalog import (
+                    audit_retrieval,
+                    register_source,
+                    list_sources,
+                )
+                if not any(
+                    source.get("source_id") == "memory-manager"
+                    for source in list_sources()
+                ):
+                    register_source(
+                        "memory-manager",
+                        memory,
+                        kind="context-memory",
+                        provenance={"system": "Penzer memory store"},
+                        role_visibility=["main"],
+                    )
+                audit_retrieval(
+                    "memory-manager",
+                    query=query,
+                    role="main",
+                    selected=True,
+                )
+            except Exception:
+                logger.exception("Could not persist knowledge retrieval audit")
         self._context_memory_cache[key] = memory
         if len(self._context_memory_cache) > 32:
             self._context_memory_cache.pop(next(iter(self._context_memory_cache)))
